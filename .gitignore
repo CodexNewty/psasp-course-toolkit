@@ -14,6 +14,8 @@ dist/
 
 # PSASP runtime backups & personal case files
 backups/
+menu_error.log
+psasp_config.json
 名字清单.json
 名字映射.json
 

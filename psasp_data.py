@@ -1317,32 +1317,6 @@ def _load_mapping(args):
     return [(args.old.strip(), args.new.strip())]
 
 
-def _slg_scan(slg_dir, name):
-    """在单线图里找真正的名字字段：名字后面必须紧跟 0，否则只是更长名字的前缀。"""
-    out = []
-    if not slg_dir.is_dir():
-        return out
-    key = name.encode("gbk")
-    for f in sorted(slg_dir.glob("*.slg")):
-        data = f.read_bytes()
-        i = 0
-        while True:
-            i = data.find(key, i)
-            if i < 0:
-                break
-            j = i + len(key)
-            if j < len(data) and data[j] == 0:
-                run, k = 0, j
-                while k < len(data) and data[k] == 0:
-                    run += 1
-                    k += 1
-                out.append((f, i, len(key) + run))
-                i = k
-            else:
-                i = j
-    return out
-
-
 def cmd_rename(args, t):
     """给母线改名：支持批量；有元件引用会拒绝；已上图需显式 --with-slg。"""
     db = find_db_dir(args.db, for_write=True)
@@ -1406,22 +1380,10 @@ def cmd_rename(args, t):
                 "不会误伤其它元件），或在软件里改名。"
                 % (total, "\n    ".join(o for o, (_, h) in plan.items() if h)))
     else:
-        for old, new in pairs:
-            hits = _slg_scan(slg_dir, old)
-            if not hits:
-                continue
-            for f, pos, span in hits:
-                if len(new.encode("gbk")) > span:
-                    die("%s 在 %s 里只有 %d 字节可用，放不下 %s" % (old, f.name, span, new))
-            plan[old] = (new, hits)
-            total += len(hits)
-        if plan and not getattr(args, "with_slg", False):
-            detail = "、".join(sorted({f.name for _, (_, h) in plan.items() for f, _, _ in h}))
-            die("这些母线已经画在单线图上（共 %d 处名字，文件 %s）：\n    %s\n"
-                "    只改数据库会让图和数据对不上。两条路：\n"
-                "      ① 在软件里改名（软件会级联更新图）；\n"
-                "      ② 加 --with-slg 让脚本把图里的名字一起改（会先备份 .slg）。"
-                % (total, detail, "\n    ".join(plan)))
+        die("单线图结构无法识别（PSASP 版本可能不同），无法精确定位这条母线的图元。\n"
+            "    为避免把别的元件标签改坏，已中止。两条路：\n"
+            "      ① 在软件里改名（软件会级联更新图）；\n"
+            "      ② 换一台同版本的机器再跑。")
 
     print("改名计划：")
     for old, new in pairs:
@@ -1470,6 +1432,8 @@ def cmd_rename(args, t):
                 data = bytearray(f.read_bytes())
                 for pos, span in items:
                     data[pos:pos + span] = nb.ljust(span, b"\x00")
+                    if span == SLG_GNAME_LEN:
+                        _set_label_width(data, pos, new)
                 f.write_bytes(data)
                 print("[*] 已更新图元名：%s（%d 处）" % (f.name, len(items)))
     except SystemExit:
@@ -1493,9 +1457,11 @@ def cmd_rename(args, t):
     if bad2:
         die("改名后校验不符（按记录 ID 比对）：%s；请 restore %s"
             % ("；".join("%s→%s 实际 %s" % b for b in bad2[:5]), bak))
-    for old in plan:
-        if _slg_scan(slg_dir, old):
-            die("图里还残留旧名字 %s，请 restore %s" % (old, bak))
+    for old, (new, positions) in plan.items():
+        nb = new.encode("gbk")
+        for f, pos, span in positions:
+            if not f.read_bytes()[pos:pos + span].startswith(nb):
+                die("图里 %s 的这处名字没改成 %s，请 restore %s" % (f.name, new, bak))
     print("[√] 改名完成，共 %d 条母线。" % len(recs2))
     if plan:
         print("    图上共更新 %d 处，请打开软件确认图形正常。" % total)
@@ -1826,6 +1792,16 @@ def parse_slg(path):
     return out
 
 
+def _set_label_width(buf, pos, name):
+    """第 1 处名字后面 +64/+68 是标签像素宽度（实测 = GBK 字节数 × 6），改名后同步。"""
+    try:
+        w = len(name.encode("gbk")) * 6
+        h = struct.unpack_from("<H", buf, pos + 66)[0]
+        struct.pack_into("<4H", buf, pos + 64, w, h, w, h)
+    except Exception:
+        pass
+
+
 def slg_name_slots(e):
     """一个图元里两处名字的 (位置, 可写长度)。
 
@@ -1850,66 +1826,6 @@ def load_slg_map(db):
         except (ValueError, struct.error):
             return None
     return out
-
-
-def _slg_blocks(data, name):
-    """单线图里某个名字的所有记录块：图形块(无类型) / 文字块(带类型特征)。"""
-    out, i, key = [], 0, name.encode("gbk")
-    while True:
-        i = data.find(key, i)
-        if i < 0:
-            break
-        j = i + len(key)
-        if j < len(data) and data[j] == 0:
-            run, k = 0, j
-            while k < len(data) and data[k] == 0:
-                run += 1
-                k += 1
-            out.append({"pos": i, "span": len(key) + run,
-                        "gfx": data[i - 16:i - 12] == b"\xaa\x00\x00\x00",
-                        "sig": bytes(data[i - 18:i - 8])})
-            i = k
-        else:
-            i = j
-    return out
-
-
-def _slg_pairs(blocks):
-    """把每对"图形块 + 紧跟的文字块"配对（同一图元的两条记录）。"""
-    pairs, pend = [], None
-    for b in blocks:
-        if b["gfx"]:
-            pend = b
-        elif pend is not None:
-            pairs.append((pend, b))
-            pend = None
-    return pairs
-
-
-def _learn_sigs(db, slg_data):
-    """从名字唯一的元件学习每种表的文字块特征（sig）。"""
-    from collections import Counter
-    sigs = {}
-    for tname in ("bus", "acline", "t2w", "generat", "load"):
-        tt = Table(tname)
-        if not (Path(db) / (tt.spec["file"] + ".MYD")).exists():
-            continue
-        try:
-            rs, _ = tt.read(db)
-        except SystemExit:
-            continue
-        c = Counter()
-        for r in rs:
-            nm = r[tt.key[0]]
-            for data in slg_data.values():
-                bs = _slg_blocks(data, nm)
-                if len(bs) == 2:
-                    typed = [b for b in bs if not b["gfx"]]
-                    if len(typed) == 1:
-                        c[typed[0]["sig"]] += 1
-        if c:
-            sigs[tname] = c.most_common(1)[0][0]
-    return sigs
 
 
 def cmd_autoname(args, t):
@@ -1969,49 +1885,16 @@ def cmd_autoname(args, t):
             kept.append(p)
         plan = kept
     else:
-        slg_data = {}
+        # 解析失败 = SLG 不是已知版本。此时不能猜（旧办法靠 g_name-16 的 aa 00 00 00 判图形块，
+        # 但那 12 字节是 RGB 颜色，绿色文字的发电机就不是 aa）。
+        # 只改库会让图和库脱节，所以只要工程里有单线图就整体中止。
         slg_dir = Path(db).parent / "slg"
-        if slg_dir.is_dir():
-            for f in sorted(slg_dir.glob("*.slg")):
-                slg_data[f] = f.read_bytes()
-        sig_of = _learn_sigs(db, slg_data)
-        target_sig = sig_of.get(t.name)
-
-        def indistinguishable(old):
-            if target_sig is None:
-                return False
-            for tn, names in names_by_table.items():
-                if tn == t.name or old not in names:
-                    continue
-                if sig_of.get(tn) == target_sig:
-                    return True
-            return False
-
+        if slg_dir.is_dir() and any(slg_dir.glob("*.slg")):
+            die("单线图结构无法识别（PSASP 版本可能不同），改名会让图和库脱节，已中止。\n"
+                "    ① 在软件里改名（软件会同时更新图）；\n"
+                "    ② 或换一台版本相同的机器。")
         for p in plan:
-            positions = []
-            ambiguous = p["old"] in other
-            if ambiguous and indistinguishable(p["old"]):
-                p["why"] = "与其它元件同名且图上是同一类符号，无法区分"
-                skipped.append(p)
-                continue
-            for f, data in slg_data.items():
-                bs = _slg_blocks(data, p["old"])
-                if not bs:
-                    continue
-                if ambiguous:
-                    if target_sig is None:
-                        positions = []
-                        break
-                    sel = [b for pr in _slg_pairs(bs) if pr[1]["sig"] == target_sig for b in pr]
-                else:
-                    sel = bs
-                positions += [(f, b["pos"], b["span"]) for b in sel]
-            if ambiguous and not positions:
-                skipped.append(p)
-                continue
-            p["pos"] = positions
-            kept.append(p)
-        plan = kept
+            p["pos"] = []
 
     if skipped:
         print("[!] 以下名字已跳过（请在软件里单独改）：")
@@ -2095,6 +1978,8 @@ def cmd_autoname(args, t):
             data = bytearray(f.read_bytes())
             for pos, span, nm in items:
                 data[pos:pos + span] = nm.encode("gbk").ljust(span, b"\x00")
+                if span == SLG_GNAME_LEN:
+                    _set_label_width(data, pos, nm)
             f.write_bytes(data)
             print("[*] 已更新图元名：%s（%d 处）" % (f.name, len(items)))
     except SystemExit:

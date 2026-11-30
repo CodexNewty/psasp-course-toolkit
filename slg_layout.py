@@ -463,7 +463,7 @@ def label_cost(
 
     wire_hits = 0
     for p1, p2 in wires:
-        if segment_intersects_rect(p1, p2, lbox_raw):
+        if segment_intersects_rect(p1, p2, lbox_pad):
             wire_hits += 1
 
     ax0, ay0 = (dx, dy) if anchor is None else anchor
@@ -490,9 +490,9 @@ def name_candidates(lbl: LabelBlock) -> list[tuple[int, int]]:
         ]
     if tid == 3:  # Load
         return [
-            (10, -14), (10, -5), (-(14 + w), -16),
-            (10, -24), (-(14 + w), 2), (-(14 + w), -6),
-            (18, -14), (-w // 2, -26), (-w // 2, 16),
+            (14, -14), (18, -14), (14, -22),
+            (-w // 2, -26), (-(14 + w), -20),
+            (18, -5), (-(14 + w), 4), (-w // 2, 16),
         ]
     if tid == 4:  # ACLine
         return [
@@ -503,6 +503,13 @@ def name_candidates(lbl: LabelBlock) -> list[tuple[int, int]]:
     if tid == 1:  # Bus
         half = max(24, lbl.bus_len // 2)
         if lbl.ori == 0:
+            if lbl.dx > 0:
+                return [
+                    (half - w - 4, -22), (half - w - 4, 8),
+                    (-half + 4, 8), (-half + 4, -22),
+                    (-w // 2, 8), (-w // 2, -22),
+                    (half + 6, -7), (-half - w - 6, -7),
+                ]
             return [
                 (-half + 4, 8), (half - w - 4, 8),
                 (-half + 4, -22), (half - w - 4, -22),
@@ -522,10 +529,12 @@ def value_nudge_candidates(lbl: LabelBlock) -> list[tuple[int, int]]:
         (0, 0), (0, 16), (0, -16), (16, 0), (-16, 0),
         (0, 24), (0, -24), (24, 0), (-24, 0),
         (16, 16), (-16, 16), (16, -16), (-16, -16),
+        (16, -24), (-16, -24), (16, 24), (-16, 24),
+        (24, -16), (-24, -16), (24, 16), (-24, 16),
         (0, 34), (0, -34), (36, 0), (-36, 0),
         (24, 24), (-24, 24), (24, -24), (-24, -24),
     ]
-    return [(lbl.dx + ox, lbl.dy + oy) for ox, oy in offsets]
+    return [(lbl.new_dx + ox, lbl.new_dy + oy) for ox, oy in offsets]
 
 
 def count_collisions(parsed: ParsedSLG) -> dict[str, int]:
@@ -608,27 +617,33 @@ def optimize_layout(parsed: ParsedSLG, relayout_all: bool = False, names_only: b
             if relayout_all or cur_bad or is_zero_default:
                 lbl.new_dx, lbl.new_dy = best_dx, best_dy
 
-    # Pass 2: k > 0 数值/电压/潮流标签（仅当发生碰撞时才微调）
+    # Pass 2: k > 0 数值/电压/潮流标签（仅当发生碰撞时才微调，最多 2 轮松弛）
     if not names_only:
         vk_list = [l for l in vis_labels if l.k > 0]
-        for lbl in vk_list:
-            others = other_boxes(lbl)
-            cur_score, cur_lov, cur_sov, cur_wh = label_cost(
-                lbl, lbl.new_dx, lbl.new_dy, others, sym_boxes, parsed.wires, rank=0, anchor=(lbl.dx, lbl.dy)
-            )
-            if cur_lov == 0 and cur_sov == 0 and cur_wh == 0:
-                continue
-
-            best_dx, best_dy = lbl.new_dx, lbl.new_dy
-            best_score = cur_score
-            for rank, (cdx, cdy) in enumerate(value_nudge_candidates(lbl)):
-                sc, lov, sov, wh = label_cost(
-                    lbl, cdx, cdy, others, sym_boxes, parsed.wires, rank=rank, anchor=(lbl.dx, lbl.dy)
+        for _ in range(2):
+            moved = False
+            for lbl in vk_list:
+                others = other_boxes(lbl)
+                cur_score, cur_lov, cur_sov, cur_wh = label_cost(
+                    lbl, lbl.new_dx, lbl.new_dy, others, sym_boxes, parsed.wires, rank=0, anchor=(lbl.dx, lbl.dy)
                 )
-                if sc < best_score - 1e-6:
-                    best_score = sc
-                    best_dx, best_dy = cdx, cdy
-            lbl.new_dx, lbl.new_dy = best_dx, best_dy
+                if cur_lov == 0 and cur_sov == 0 and cur_wh == 0:
+                    continue
+
+                best_dx, best_dy = lbl.new_dx, lbl.new_dy
+                best_score = cur_score
+                for rank, (cdx, cdy) in enumerate(value_nudge_candidates(lbl)):
+                    sc, lov, sov, wh = label_cost(
+                        lbl, cdx, cdy, others, sym_boxes, parsed.wires, rank=rank, anchor=(lbl.dx, lbl.dy)
+                    )
+                    if sc < best_score - 1e-6:
+                        best_score = sc
+                        best_dx, best_dy = cdx, cdy
+                if best_dx != lbl.new_dx or best_dy != lbl.new_dy:
+                    lbl.new_dx, lbl.new_dy = best_dx, best_dy
+                    moved = True
+            if not moved:
+                break
 
     for lbl in vis_labels:
         wh_repaired = (lbl.orig_w == 0 or lbl.orig_h == 0) and bool(lbl.text)

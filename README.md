@@ -48,6 +48,15 @@ psasp-course-toolkit/
 
 ---
 
+## 下载（Windows 免安装版）
+
+如果不安装 Python，可直接前往 **[GitHub Releases](https://github.com/CodexNewty/psasp-course-toolkit/releases)** 下载预编译的 Windows 可执行文件（不提交进 Git 仓库）：
+- **`psasp-menu.exe`**：交互式菜单版（内嵌管理员权限清单，双击即用，适合绝大多数同学）
+- **`psasp-data.exe`**：纯命令行版（适合批处理脚本与 AI Agent 自动化调用）
+- **环境要求**：Windows 10/11 x64 + PSASP 7.4x，**无需安装 Python**；首次使用前需先用 PSASP 打开一次目标工程再关闭。
+
+---
+
 ## 快速上手
 
 ### 1. 环境准备
@@ -81,7 +90,7 @@ python psasp_calc.py cases/case_DEMO.json
 ```bat
 pip install pyinstaller
 pyinstaller --onefile --name psasp-data psasp_data.py
-pyinstaller --onefile --uac-admin --name psasp-menu psasp_menu.py
+pyinstaller --onefile --uac-admin --name psasp-menu --paths . --hidden-import slg_layout psasp_menu.py
 ```
 
 ---

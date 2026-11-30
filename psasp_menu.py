@@ -24,12 +24,28 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import psasp_data as core  # noqa: E402
 
+VERSION = "1.0.0"
+
+# 单线图排版模块：优先 exe 同级（打包后已内嵌，源码运行时才需要），可用 PSASP_LAYOUT_DIR 指定
+for _cand in (core.app_dir(),
+              Path(os.environ.get("PSASP_LAYOUT_DIR", "")) if os.environ.get("PSASP_LAYOUT_DIR") else None,
+              Path(__file__).resolve().parent):
+    if _cand and (_cand / "slg_layout.py").exists():
+        if str(_cand) not in sys.path:
+            sys.path.insert(0, str(_cand))
+        break
+try:
+    import slg_layout as slg_lay  # noqa: E402
+except Exception:
+    slg_lay = None
+
 
 # --------------------------------------------------------------------------
 # 输入小工具
 # --------------------------------------------------------------------------
 _SERVICE_OK = False
 
+# JSON 默认放在程序所在目录（跟着 exe 走，换机器不用改）；可用 PSASP_JSON_DIR 覆盖
 JSON_DIR = Path(os.environ.get("PSASP_JSON_DIR") or core.app_dir())
 
 
@@ -271,10 +287,11 @@ def choose_table(db):
         print("  %d) %-10s %-8s %s" % (i, name, spec["cn"], info))
     print("  6) 智能重命名（自动检测交流线 / 变压器）")
     print("  7) 导入 JSON 改数值（从 psasp_auto 目录选文件）")
+    print("  8) 整理单线图标签位置（压图标 / 字叠字）")
     print("  9) 重新选工程")
     print("  0) 退出")
     print()
-    sel = ask_num("请选择 [0-9]：", [0, 1, 2, 3, 4, 5, 6, 7, 9], "输入 1 = 母线")
+    sel = ask_num("请选择 [0-9]：", [0, 1, 2, 3, 4, 5, 6, 7, 8, 9], "输入 1 = 母线")
     if sel == "0":
         return None, None
     if sel == "9":
@@ -284,6 +301,9 @@ def choose_table(db):
         return "again", None
     if sel == "7":
         import_json_flow(db)
+        return "again", None
+    if sel == "8":
+        layout_flow(db)
         return "again", None
     name = ORDER[int(sel) - 1]
     if not (db / (core.TABLES[name]["file"] + ".MYD")).exists():
@@ -1075,6 +1095,125 @@ def import_json_flow(db):
     apply_json(db, core.Table(name), text, label=label)
 
 
+def _layout_target(db):
+    return db.parent / "slg" / "SLG_1.slg"
+
+
+def _layout_restore(slg):
+    proj = slg_lay.infer_proj_label(slg)
+    baks = [b for b in slg_lay.list_backups() if proj in b.parent.name]
+    if not baks:
+        print("\n  没有找到 %s 的排版备份（before_layout_*）。" % proj)
+        pause()
+        return
+    print("\n  可用备份（新 → 旧）：")
+    for i, b in enumerate(baks[:10], 1):
+        print("   %d) %-46s %s" % (i, b.parent.name,
+              time.strftime("%m-%d %H:%M", time.localtime(b.stat().st_mtime))))
+    n = min(10, len(baks))
+    sel = ask_num("请选择要恢复的备份 [1-%d]：" % n, list(range(1, n + 1)), "输入 1")
+    idx = int(sel) - 1
+    if not 0 <= idx < len(baks):
+        print("  已取消。")
+        pause()
+        return
+    bak = baks[idx]
+    print("\n  将把 %s 覆盖回：\n      %s" % (bak.parent.name, slg))
+    if not ask_yes("  确认恢复", default=False):
+        print("  已取消。")
+        pause()
+        return
+    try:
+        slg_lay.restore_backup(bak, slg)
+    except Exception as e:
+        print("  [x] 恢复失败：%s" % e)
+        pause()
+        return
+    print("  [√] 已恢复并校验通过。回 PSASP 重新打开工程即可。")
+    pause()
+
+
+def layout_flow(db):
+    """整理单线图标签位置：只改 SLG，不动数据库。"""
+    cls()
+    print("【整理单线图标签位置】")
+    print()
+    if slg_lay is None:
+        print("  [x] 找不到 slg_layout.py，这个功能不可用。")
+        print("      把它放在本程序旁边，或设 PSASP_LAYOUT_DIR 指向它所在目录。")
+        pause()
+        return
+    slg = _layout_target(db)
+    if not slg.exists():
+        print("  [x] 这个工程没有单线图：%s" % slg)
+        pause()
+        return
+    print("  文件：%s（%d 字节）" % (slg, slg.stat().st_size))
+    print("  只改 SLG，不动数据库 —— 不用停 MySQL 服务。")
+    print("  但请先在 PSASP 里【关闭当前工程】，改完再重新打开，")
+    print("  否则软件保存时会用内存数据把 SLG 整个写回去。")
+    print()
+    print("  1) 安全整理（修复压图标 + 推开碰撞，保留手拖位置）")
+    print("  2) 全图统一重排（所有标签按最优位置重排）")
+    print("  3) 仅预览（不写盘）")
+    print("  4) 从备份恢复")
+    print("  0) 返回")
+    sel = ask_num("\n请选择 [0-4]：", [0, 1, 2, 3, 4], "输入 1 = 安全整理")
+    if sel == "0":
+        return
+    if sel == "4":
+        _layout_restore(slg)
+        return
+
+    try:
+        parsed = slg_lay.parse_slg(slg)
+        before = slg_lay.count_collisions(parsed)
+        changes = slg_lay.optimize_layout(parsed, relayout_all=(sel == "2"),
+                                          names_only=False)
+        after = slg_lay.count_collisions(parsed)
+        slg_lay.print_summary(parsed, before, after, changes)
+    except Exception as e:
+        print("\n  [x] 解析/计算失败：%s" % e)
+        pause()
+        return
+
+    if not changes:
+        print("\n  布局已经很好，没有需要调整的标签。")
+        pause()
+        return
+    if sel == "3":
+        print("\n  （仅预览，未写入任何文件）")
+        pause()
+        return
+
+    if core.psasp_running():
+        print("\n  [!] PSASP 正在运行。请先在软件里【关闭当前工程】，")
+        print("      否则它保存时会覆盖本次修改。")
+        if not ask_yes("  我已关闭当前工程，继续", default=False):
+            print("  已取消。")
+            pause()
+            return
+    if not ask_yes("\n  写入以上 %d 处调整" % len(changes), default=True):
+        print("  已取消。")
+        pause()
+        return
+    try:
+        bak = slg_lay.apply_changes(parsed, changes, slg_lay.infer_proj_label(slg))
+    except PermissionError as e:
+        print("\n  [x] 没有写权限：%s" % e)
+        print("      请以管理员身份运行本程序（右键 → 以管理员身份运行）。")
+        pause()
+        return
+    except Exception as e:
+        print("\n  [x] 写入失败：%s" % e)
+        pause()
+        return
+    print("\n  [√] 已写入并校验通过。原文件备份：")
+    print("      %s" % bak)
+    print("      回 PSASP 重新打开工程即可看到效果。")
+    pause()
+
+
 # --------------------------------------------------------------------------
 # 元件菜单
 # --------------------------------------------------------------------------
@@ -1134,6 +1273,9 @@ def main():
             _s.reconfigure(encoding="utf-8")
         except Exception:
             pass
+
+    print("PSASP 课程设计工具包 · 菜单版 v%s" % VERSION)
+    print("（PSASP 7.4x / Windows x64 / 修改数据需关闭软件）")
 
     while True:
         db = choose_project()
