@@ -1,0 +1,30 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.venv/
+venv/
+
+# PyInstaller build artifacts (publish binaries via GitHub Releases instead)
+build/
+dist/
+*.spec
+*.exe
+
+# PSASP runtime backups & personal case files
+backups/
+名字清单.json
+名字映射.json
+
+# Keep only the fictional DEMO case & output in Git
+cases/*.json
+!cases/case_DEMO.json
+output/*
+!output/DEMO/
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

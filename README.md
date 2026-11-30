@@ -1,0 +1,106 @@
+# PSASP 7.4 电力系统课程设计自动化工具包 (psasp-course-toolkit)
+
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![Python 3.8+](https://img.shields.io/badge/Python-3.8%2B-green.svg)](https://www.python.org/)
+[![Platform: Windows](https://img.shields.io/badge/Platform-Windows-lightgrey.svg)](#)
+
+专为电气工程专业 **PSASP 7.4 电力系统运行方式分析课程设计** 打造的一站式效率工具：
+**Word 题目半自动提取 → 全网标幺值自动计算 → 一键生成建模蓝图与 CSV/JSON → 智能重命名与直写 PSASP 数据库**。
+
+告别在 PSASP 弹窗里手工敲 180+ 个参数、反复排查零序/变比/抄数错误的痛苦，**熟练 30 分钟、新手 45~60 分钟**零差错完成大/小方式潮流、N-1/N-2、三相短路与暂态稳定全套仿真！
+
+---
+
+## 核心特性
+
+1. **Word 题目半自动解析（`docx_to_json.py`）**：
+   - 自动读取 `.docx` 任务书中的负荷表、发电机参数表、线路正/零序单位参数、主变参数、裕度/厂用电率、平衡机参数与暂态故障描述（覆盖 90% 参数）；
+   - 自动弹出 Word 里的拓扑图，终端一行输入 6 条双回线路长度（如 `1 2 20，1 3 20，...`），30 秒生成结构化 JSON。
+2. **全网标幺值自动计算与导出（`psasp_calc.py`）**：
+   - 自动归算 220kV 线路正/零序及 $\pi$ 型半电纳 $B/2^*$、双绕组主变阻抗与非标准变比 $T_k^*$、同步机 Model 0 参数（归算至 $S_B=100\text{ MVA}$）、大/小方式负荷与净出力；
+   - 一键输出：参数计算总表（Markdown）、高清空骨架建模参考图（PNG）、5 张表 CSV、跨表改值 JSON 及一键批处理脚本。
+3. **PSASP 7.4 数据库直读直写引擎（`psasp_data.py` & `psasp_menu.py`）**：
+   - 支持 **母线 `bus`、交流线 `acline`、双绕组变压器 `t2w`、发电机 `generat`、负荷 `load`** 全部 5 张 MyISAM 定长表；
+   - 内置 **智能重命名（`autoname`）** 与 **变压器方向检测翻转（`--fix-direction`）**，搭空骨架时连线路和主变的名字都不用手改；
+   - 三重安全闸门：**进程/端口检测 → 写前自动备份 → 原子替换 + 回读校验**，支持一条命令 `restore` 回滚。
+
+---
+
+## 目录结构
+
+```text
+psasp-course-toolkit/
+├── docx_to_json.py                  # Word 题目半自动解析器（拖拽可用）
+├── psasp_calc.py                    # 通用标幺值算参 + CSV/JSON 导出 + 蓝图生成
+├── psasp_data.py                    # PSASP 7.4 MyISAM 直读直写核心 CLI
+├── psasp_menu.py                    # 交互式菜单（可打包为 psasp-menu.exe）
+├── slg_layout.py                    # 单线图布局辅助模块
+├── 从Word生成JSON.bat                # Windows 拖拽 .docx 一键算参入口
+├── 拖拽JSON到这里算参.bat            # Windows 拖拽 .json 一键算参入口
+├── cases/
+│   └── case_DEMO.json               # 虚构示例题目配置（不含任何真实学校题目）
+├── output/
+│   └── DEMO/                        # 示例运行输出（参数总表、CSV、改值 JSON、蓝图）
+└── docs/
+    ├── 极简速通操作手册（自动导入版）.md  # 面向同学的 5 步 1 页纸速通教程
+    └── 完整接口与数据库文档.md            # 面向开发者与 AI Agent 的完整接口规范
+```
+
+---
+
+## 快速上手
+
+### 1. 环境准备
+- Windows 10/11 + PSASP 7.4x
+- Python 3.8+（`psasp_data.py` / `psasp_menu.py` 核心读写**零第三方依赖**）
+- 如需 Word 解析与绘制建模蓝图，安装可选依赖：
+  ```bat
+  pip install -r requirements.txt
+  ```
+
+### 2. 体验虚构示例（DEMO）
+```bat
+python psasp_calc.py cases/case_DEMO.json
+```
+执行后会在 `output/DEMO/` 下生成参数总表、7 份 CSV、大/小方式改值 JSON 与高清建模参考图。
+
+### 3. 5 步完成自己的课程设计
+详细步骤请直接阅读 👉 **[docs/极简速通操作手册（自动导入版）.md](docs/极简速通操作手册（自动导入版）.md)**：
+1. 把题目 `.docx` 拖到 `从Word生成JSON.bat`（或复制修改 `cases/case_DEMO.json`）；
+2. 在 PSASP 7.4 中照着生成的建模参考图搭空骨架（所有数值全留空），保存并关闭 PSASP；
+3. 管理员运行 `python psasp_menu.py`（或 Release 中的 `psasp-menu.exe`）→ 选 `6` 智能重命名 → 选 `7` 导入大方式 JSON → 在 PSASP 中建 `作业_1` 跑大方式潮流；
+4. 再次导入小方式 JSON → 在 PSASP 中新建 `作业_2` 刷新并跑小方式潮流（不要刷新 `作业_1`）；
+5. 基于 `作业_1` 依次完成 N-1 / N-2、三相短路（基于方案 + 国标）与暂态稳定仿真。
+
+---
+
+## 自行打包 Windows 可执行文件（可选）
+
+如需给未安装 Python 的同学使用，可用 PyInstaller 打包并发布到 GitHub Releases：
+
+```bat
+pip install pyinstaller
+pyinstaller --onefile --name psasp-data psasp_data.py
+pyinstaller --onefile --uac-admin --name psasp-menu psasp_menu.py
+```
+
+---
+
+## 面向 AI Agent / 自动化调用
+
+本工具支持纯命令行非交互调用，详见 [docs/完整接口与数据库文档.md](docs/完整接口与数据库文档.md) 附录 B：
+```bat
+python psasp_data.py --db "<工程目录>\db" import output/DEMO/json/DEMO_大方式_改值.json --yes --stop-service
+```
+
+---
+
+## 免责声明
+
+- 本项目仅通过读写用户本地工程目录下的标准 MySQL 5.0 MyISAM 数据表（`.MYD`）来辅助个人电力系统课程设计的参数批量编辑与教学演示，**不涉及任何软件破解、反编译或绕过授权机制**，与 PSASP 官方及中国电力科学研究院无任何关联。
+- 仓库内 `cases/case_DEMO.json` 为**完全虚构的示例数据**，不包含任何学校真实考题或学生作业。
+- 写入数据库前请务必关闭 PSASP 并做好工程备份（工具也会在 `backups/` 目录自动备份）。
+
+## License
+
+[MIT License](LICENSE)

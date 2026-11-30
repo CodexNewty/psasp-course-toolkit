@@ -1,0 +1,4 @@
+# Core database read/write (psasp_data.py, psasp_menu.py) uses Python standard library only.
+# Optional dependencies for Word parsing (docx_to_json.py) and blueprint plotting (psasp_calc.py):
+python-docx>=1.0.0
+matplotlib>=3.7.0

@@ -1,0 +1,119 @@
+{
+  "case_id": "DEMO",
+  "title": "DEMO 电力系统运行方式分析和计算（示例模板，请按自己题目修改）",
+  "base": {
+    "SB_MVA": 100.0,
+    "UB_HV_kV": 230.0,
+    "UB_LV_kV": 15.75,
+    "freq_Hz": 50.0
+  },
+  "buses": [
+    {"name": "Bus1", "station": "#1(500kV/平衡站)", "level": "HV", "pos": [0.10, 0.52]},
+    {"name": "Bus2", "station": "#2", "level": "HV", "pos": [0.32, 0.78]},
+    {"name": "Bus3", "station": "#3", "level": "HV", "pos": [0.46, 0.24]},
+    {"name": "Bus4", "station": "#4", "level": "HV", "pos": [0.56, 0.78]},
+    {"name": "Bus5", "station": "#5", "level": "HV", "pos": [0.76, 0.78]},
+    {"name": "Bus6", "station": "G电厂220kV", "level": "HV", "pos": [0.76, 0.32]},
+    {"name": "Bus7", "station": "G1机端", "level": "LV", "pos": [0.92, 0.46]},
+    {"name": "Bus8", "station": "G2机端", "level": "LV", "pos": [0.92, 0.32]},
+    {"name": "Bus9", "station": "G3机端", "level": "LV", "pos": [0.92, 0.18]}
+  ],
+  "line_type": {
+    "model": "LGJ-2×300(示例)",
+    "r1_ohm_per_km": 0.055,
+    "x1_ohm_per_km": 0.310,
+    "c1_uF_per_km": 0.0115,
+    "r0_ohm_per_km": 0.200,
+    "x0_ohm_per_km": 0.950,
+    "c0_uF_per_km": 0.0080,
+    "rate_kA": 1.20,
+    "up_limit_pct": 100.0
+  },
+  "corridors": [
+    {"prefix": "L12", "i_bus": "Bus1", "j_bus": "Bus2", "length_km": 15.0, "circuits": 2},
+    {"prefix": "L13", "i_bus": "Bus1", "j_bus": "Bus3", "length_km": 18.0, "circuits": 2},
+    {"prefix": "L24", "i_bus": "Bus2", "j_bus": "Bus4", "length_km": 14.0, "circuits": 2},
+    {"prefix": "L45", "i_bus": "Bus4", "j_bus": "Bus5", "length_km": 16.0, "circuits": 2},
+    {"prefix": "L56", "i_bus": "Bus5", "j_bus": "Bus6", "length_km": 22.0, "circuits": 2},
+    {"prefix": "L36", "i_bus": "Bus3", "j_bus": "Bus6", "length_km": 25.0, "circuits": 2, "fault_mark": "50% 示例故障点"}
+  ],
+  "loads": {
+    "min_load_factor": 0.60,
+    "daily_load_factor": 0.85,
+    "items": [
+      {"name": "LD2", "bus": "Bus2", "P_max_MW": 200.0, "Q_max_Mvar": 80.0},
+      {"name": "LD3", "bus": "Bus3", "P_max_MW": 300.0, "Q_max_Mvar": 120.0},
+      {"name": "LD4", "bus": "Bus4", "P_max_MW": 250.0, "Q_max_Mvar": 100.0},
+      {"name": "LD5", "bus": "Bus5", "P_max_MW": 280.0, "Q_max_Mvar": 110.0}
+    ]
+  },
+  "slack": {
+    "name": "G0",
+    "bus": "Bus1",
+    "V0_pu": 1.0,
+    "Angle_deg": 0.0,
+    "Xdp_pu": 0.005,
+    "Xdpp_pu": 0.005,
+    "X2_pu": 0.005,
+    "Tj_s": 50.0
+  },
+  "generators": {
+    "reserve_ratio": 0.10,
+    "aux_power_ratio": 0.075,
+    "units": [
+      {
+        "name": "G1", "bus": "Bus7", "P_rated_MW": 320.0, "cos_phi": 0.85,
+        "V_rated_kV": 15.75, "V0_pu": 1.0, "Pmax_MW": 320.0, "Pmin_MW": 160.0,
+        "Xd": 1.85, "Xdp": 0.26, "Xdpp": 0.20, "Xq": 1.65, "X2": 0.20,
+        "Td0p_s": 4.5, "Tj_s": 10.0,
+        "online_big": true, "online_small": true
+      },
+      {
+        "name": "G2", "bus": "Bus8", "P_rated_MW": 320.0, "cos_phi": 0.85,
+        "V_rated_kV": 15.75, "V0_pu": 1.0, "Pmax_MW": 320.0, "Pmin_MW": 160.0,
+        "Xd": 1.85, "Xdp": 0.26, "Xdpp": 0.20, "Xq": 1.65, "X2": 0.20,
+        "Td0p_s": 4.5, "Tj_s": 10.0,
+        "online_big": true, "online_small": false
+      },
+      {
+        "name": "G3", "bus": "Bus9", "P_rated_MW": 320.0, "cos_phi": 0.85,
+        "V_rated_kV": 15.75, "V0_pu": 1.0, "Pmax_MW": 320.0, "Pmin_MW": 160.0,
+        "Xd": 1.85, "Xdp": 0.26, "Xdpp": 0.20, "Xq": 1.65, "X2": 0.20,
+        "Td0p_s": 4.5, "Tj_s": 10.0,
+        "online_big": true, "online_small": false
+      }
+    ]
+  },
+  "transformers": [
+    {
+      "name": "T1", "i_bus": "Bus7", "j_bus": "Bus6",
+      "i_conn": "D", "j_conn": "YG", "zero_conn": "JG",
+      "S_rated_MVA": 380.0, "Vs_pct": 10.5,
+      "U_LV_kV": 15.75, "U_HV_nom_kV": 242.0, "tap_pct": 0.0,
+      "up_limit_pct": 100.0
+    },
+    {
+      "name": "T2", "i_bus": "Bus8", "j_bus": "Bus6",
+      "i_conn": "D", "j_conn": "YG", "zero_conn": "JG",
+      "S_rated_MVA": 380.0, "Vs_pct": 10.5,
+      "U_LV_kV": 15.75, "U_HV_nom_kV": 242.0, "tap_pct": 0.0,
+      "up_limit_pct": 100.0
+    },
+    {
+      "name": "T3", "i_bus": "Bus9", "j_bus": "Bus6",
+      "i_conn": "D", "j_conn": "YG", "zero_conn": "JG",
+      "S_rated_MVA": 380.0, "Vs_pct": 10.5,
+      "U_LV_kV": 15.75, "U_HV_nom_kV": 242.0, "tap_pct": 0.0,
+      "up_limit_pct": 100.0
+    }
+  ],
+  "transient_fault": {
+    "duration_s": 10.0,
+    "line": "L36_1 (Bus3 -> Bus6)",
+    "location_pct": 50.0,
+    "sequence": [
+      {"t_s": 2.0, "event": "L36_1 中点发生示例故障"},
+      {"t_s": 2.2, "event": "故障切除"}
+    ]
+  }
+}
