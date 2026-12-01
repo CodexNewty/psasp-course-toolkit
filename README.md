@@ -23,6 +23,8 @@
    - 支持 **母线 `bus`、交流线 `acline`、双绕组变压器 `t2w`、发电机 `generat`、负荷 `load`** 全部 5 张 MyISAM 定长表；
    - 内置 **智能重命名（`autoname`）** 与 **变压器方向检测翻转（`--fix-direction`）**，搭空骨架时连线路和主变的名字都不用手改；
    - 三重安全闸门：**进程/端口检测 → 写前自动备份 → 原子替换 + 回读校验**，支持一条命令 `restore` 回滚。
+4. **一键写入 4 项计算作业配置（`psasp_jobs.py`）**：
+   - 基于已算好的大方式潮流（`作业_1`），直接一键写入 **N-1（`N1_Check`）、自动配对全部同塔双回的 N-2（`N2_Check`）、国标 GB/T 15544 三相短路（`作业1`）及多段暂态稳定故障序列（`作业_1`）**，并自动调用 `myisamchk -rq` 重建索引，打开 PSASP 直接点“计算”即可！
 
 ---
 
@@ -33,6 +35,7 @@ psasp-course-toolkit/
 ├── docx_to_json.py                  # Word 题目半自动解析器（拖拽可用）
 ├── psasp_calc.py                    # 通用标幺值算参 + CSV/JSON 导出 + 蓝图生成
 ├── psasp_data.py                    # PSASP 7.4 MyISAM 直读直写核心 CLI
+├── psasp_jobs.py                    # 一键写入 N-1/N-2、国标三相短路与暂态稳定故障作业
 ├── psasp_menu.py                    # 交互式菜单（可打包为 psasp-menu.exe）
 ├── slg_layout.py                    # 单线图布局辅助模块
 ├── 从Word生成JSON.bat                # Windows 拖拽 .docx 一键算参入口
@@ -99,7 +102,13 @@ pyinstaller --onefile --uac-admin --name psasp-menu --paths . --hidden-import sl
 
 本工具支持纯命令行非交互调用，详见 [docs/完整接口与数据库文档.md](docs/完整接口与数据库文档.md) 附录 B：
 ```bat
+:: 1) 一键导入元件参数
 python psasp_data.py --db "<工程目录>\db" import output/DEMO/json/DEMO_大方式_改值.json --yes --stop-service
+
+:: 2) 算完大方式潮流 作业_1 后，一键写入 N-1/N-2、国标三相短路与暂态稳定故障序列
+net stop mysql_psasp
+python psasp_jobs.py --db "<工程目录>\db" --case cases/case_DEMO.json --yes
+net start mysql_psasp
 ```
 
 ---
