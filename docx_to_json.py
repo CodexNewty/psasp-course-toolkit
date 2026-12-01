@@ -22,10 +22,14 @@ import argparse
 import json
 import os
 import re
+import shutil
+import struct
 import subprocess
 import sys
 import tempfile
+import time
 import zipfile
+import zlib
 from pathlib import Path
 
 try:
@@ -47,8 +51,161 @@ def _float_match(pattern, text, default=None, flags=re.S, defaults_log=None, fie
     return float(_norm_sign(m.group(1)))
 
 
-def extract_first_image(docx_path):
-    """提取 Word 内第一张图片（通常是网络拓扑图）到临时文件。"""
+def _unfilter_scanline(ftype, line, prev, bpp):
+    """就地还原 PNG 的 5 种行过滤（0=None/1=Sub/2=Up/3=Average/4=Paeth）。"""
+    n = len(line)
+    if ftype == 0:
+        return
+    if ftype == 1:
+        for i in range(bpp, n):
+            line[i] = (line[i] + line[i - bpp]) & 0xFF
+    elif ftype == 2:
+        for i in range(n):
+            line[i] = (line[i] + prev[i]) & 0xFF
+    elif ftype == 3:
+        for i in range(n):
+            a = line[i - bpp] if i >= bpp else 0
+            line[i] = (line[i] + ((a + prev[i]) >> 1)) & 0xFF
+    elif ftype == 4:
+        for i in range(n):
+            a = line[i - bpp] if i >= bpp else 0
+            b = prev[i]
+            c = prev[i - bpp] if i >= bpp else 0
+            pa, pb, pc = abs(b - c), abs(a - c), abs(a + b - 2 * c)
+            pred = a if (pa <= pb and pa <= pc) else (b if pb <= pc else c)
+            line[i] = (line[i] + pred) & 0xFF
+    else:
+        raise ValueError("未知 PNG 行过滤类型 %d" % ftype)
+
+
+def _png_chunk(tag, data):
+    return (struct.pack(">I", len(data)) + tag + data
+            + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF))
+
+
+def _png_flatten_white(src, dst):
+    """纯 Python 把 8 位 PNG 的透明通道合成到纯白底（不依赖 Pillow，exe 里也能用）。"""
+    blob = Path(src).read_bytes()
+    if blob[:8] != b"\x89PNG\r\n\x1a\n":
+        return False
+    pos, ihdr, plte, trns, idat = 8, None, None, None, bytearray()
+    while pos + 8 <= len(blob):
+        size = struct.unpack(">I", blob[pos:pos + 4])[0]
+        tag = blob[pos + 4:pos + 8]
+        body = blob[pos + 8:pos + 8 + size]
+        if tag == b"IHDR":
+            ihdr = struct.unpack(">IIBBBBB", body)
+        elif tag == b"PLTE":
+            plte = body
+        elif tag == b"tRNS":
+            trns = body
+        elif tag == b"IDAT":
+            idat += body
+        elif tag == b"IEND":
+            break
+        pos += 12 + size
+    if not ihdr:
+        return False
+    width, height, depth, ctype, _comp, _filt, interlace = ihdr
+    if depth != 8 or interlace != 0 or ctype not in (3, 4, 6):
+        return False                      # 真彩色无 alpha(2)/低位深/隔行：交给 Pillow 或原样
+    if ctype == 3 and not plte:
+        return False
+    nch = {3: 1, 4: 2, 6: 4}[ctype]
+    stride = width * nch
+    raw = zlib.decompress(bytes(idat))
+    if len(raw) < height * (stride + 1):
+        return False
+    prev = bytearray(stride)
+    rows = []
+    p = 0
+    for _y in range(height):
+        ftype = raw[p]
+        p += 1
+        line = bytearray(raw[p:p + stride])
+        p += stride
+        _unfilter_scanline(ftype, line, prev, nch)
+        prev = line
+        rgb = bytearray(width * 3)
+        if ctype == 6:                     # RGBA
+            for x in range(width):
+                r, g, b, a = line[4 * x], line[4 * x + 1], line[4 * x + 2], line[4 * x + 3]
+                rgb[3 * x] = (r * a + 255 * (255 - a) + 127) // 255
+                rgb[3 * x + 1] = (g * a + 255 * (255 - a) + 127) // 255
+                rgb[3 * x + 2] = (b * a + 255 * (255 - a) + 127) // 255
+        elif ctype == 4:                   # 灰度 + alpha
+            for x in range(width):
+                v, a = line[2 * x], line[2 * x + 1]
+                c = (v * a + 255 * (255 - a) + 127) // 255
+                rgb[3 * x] = rgb[3 * x + 1] = rgb[3 * x + 2] = c
+        else:                              # 调色板 + tRNS
+            for x in range(width):
+                idx = line[x]
+                r, g, b = plte[3 * idx], plte[3 * idx + 1], plte[3 * idx + 2]
+                a = trns[idx] if (trns and idx < len(trns)) else 255
+                rgb[3 * x] = (r * a + 255 * (255 - a) + 127) // 255
+                rgb[3 * x + 1] = (g * a + 255 * (255 - a) + 127) // 255
+                rgb[3 * x + 2] = (b * a + 255 * (255 - a) + 127) // 255
+        rows.append(b"\x00" + bytes(rgb))
+    out = (b"\x89PNG\r\n\x1a\n"
+           + _png_chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0))
+           + _png_chunk(b"IDAT", zlib.compress(b"".join(rows), 9))
+           + _png_chunk(b"IEND", b""))
+    Path(dst).write_bytes(out)
+    return True
+
+
+def _flatten_image_on_white(src, dst):
+    """把带透明通道的图合成到 #FFFFFF；无需处理或处理不了返回 False。"""
+    src, dst = Path(src), Path(dst)
+    try:
+        from PIL import Image
+    except Exception:
+        Image = None
+    if Image is not None:
+        try:
+            with Image.open(str(src)) as im:
+                has_alpha = (im.mode in ("RGBA", "LA", "PA")
+                             or (im.mode == "P" and "transparency" in im.info))
+                if has_alpha:
+                    rgba = im.convert("RGBA")
+                    bg = Image.new("RGB", rgba.size, (255, 255, 255))
+                    bg.paste(rgba, mask=rgba.split()[-1])
+                    bg.save(str(dst), "PNG")
+                    return True
+                return False
+        except Exception:
+            pass
+    if src.suffix.lower() == ".png":
+        try:
+            return _png_flatten_white(src, dst)
+        except Exception:
+            return False
+    return False
+
+
+def _publish(tmp_file, base_path):
+    """把临时产物放到 base_path；被看图器占用就退到 _2、_3…"""
+    for i in range(0, 10):
+        cand = base_path if i == 0 else base_path.with_name(
+            "%s_%d%s" % (base_path.stem, i, base_path.suffix))
+        try:
+            os.replace(str(tmp_file), str(cand))
+            return cand
+        except OSError:
+            continue
+    cand = base_path.with_name("%s_%d%s" % (base_path.stem, int(time.time()), base_path.suffix))
+    os.replace(str(tmp_file), str(cand))
+    return cand
+
+
+def extract_first_image(docx_path, case_id=None):
+    """提取 Word 内第一张图片（通常是网络拓扑图）到临时文件。
+
+    * 透明底（Word 导出的黑字透明图）会合成到纯白底，避免深色看图器里糊成一团；
+    * 文件名带题号（psasp_topo_<题号>.png），多套题不会互相覆盖；
+    * 目标文件被看图器占用时自动改用 _2/_3，不会写失败。
+    """
     with zipfile.ZipFile(docx_path, "r") as zf:
         imgs = sorted(
             [n for n in zf.namelist()
@@ -56,10 +213,73 @@ def extract_first_image(docx_path):
         )
         if not imgs:
             return None
-        ext = Path(imgs[0]).suffix
-        tmp = Path(tempfile.gettempdir()) / f"psasp_topo_preview{ext}"
-        tmp.write_bytes(zf.read(imgs[0]))
-        return tmp
+        raw = zf.read(imgs[0])
+        ext = (Path(imgs[0]).suffix or ".png").lower()
+
+    tag = re.sub(r"[^0-9A-Za-z_-]+", "_", str(case_id or Path(docx_path).stem)).strip("_") or "CUSTOM"
+    base = Path(tempfile.gettempdir()) / ("psasp_topo_%s" % tag)
+
+    fd, src_tmp = tempfile.mkstemp(suffix=ext, prefix="psasp_topo_src_")
+    os.close(fd)
+    Path(src_tmp).write_bytes(raw)
+    try:
+        fd, out_tmp = tempfile.mkstemp(suffix=".png", prefix="psasp_topo_out_")
+        os.close(fd)
+        if _flatten_image_on_white(src_tmp, out_tmp):
+            return _publish(Path(out_tmp), base.with_suffix(".png"))
+        try:
+            os.unlink(out_tmp)
+        except OSError:
+            pass
+        fd, raw_tmp = tempfile.mkstemp(suffix=ext, prefix="psasp_topo_out_")
+        os.close(fd)
+        shutil.copyfile(src_tmp, raw_tmp)
+        return _publish(Path(raw_tmp), base.with_suffix(ext))
+    finally:
+        try:
+            os.unlink(src_tmp)
+        except OSError:
+            pass
+
+
+def parse_tap_pct(text):
+    """解析主变抽头百分比。
+
+    返回 (值, 是否未知)：
+        「运行在＋5%抽头」/「抽头在-2.5%」 -> (5.0 / -2.5, False)
+        「抽头运行在主抽头」/ 额定抽头 / 中间抽头 -> (0.0, False)
+        两者都没有 -> (0.0, True)，交给交互阶段确认
+    """
+    m = re.search(r"(?:运行在|运行于|抽头(?:运行)?在|位于)\s*([+\-＋－]?\s*\d+(?:\.\d+)?)\s*%",
+                  text or "")
+    if m:
+        return float(_norm_sign(m.group(1))), False
+    if re.search(r"(?:主抽头|额定抽头|中间抽头)", text or ""):
+        return 0.0, False
+    return 0.0, True
+
+
+def parse_fault_desc(text):
+    """从故障描述里取 (故障两站, 百分比)。
+
+    支持三种写法：
+        在节点1和节点3的线路50%处…       -> (('Bus1','Bus3'), 50.0)
+        #1与#2的线路50%处…               -> (('Bus1','Bus2'), 50.0)
+        在节点3和发电厂G的线路40%处…     -> (('Bus3','Bus6'), 40.0)
+    返回 (pair, pct)，识别不到返回 (None, None)。
+    """
+    m = re.search(
+        r"(?:节点|#)\s*(\d+)\s*(?:和|与|至|到|及)\s*(?:(?:节点|#)\s*)?(\d+|发电厂\s*G|G)"
+        r"\s*的?\s*(?:线路)?\s*[^0-9%\n]{0,4}?([\d.]+)\s*%",
+        text or "")
+    if not m:
+        return None, None
+    a = int(m.group(1))
+    b_tok = m.group(2)
+    b = 6 if "G" in b_tok.upper() else int(re.search(r"\d+", b_tok).group())
+    if a == b:
+        return None, None
+    return ("Bus%d" % min(a, b), "Bus%d" % max(a, b)), float(m.group(3))
 
 
 def parse_docx(docx_path):
@@ -186,8 +406,9 @@ def parse_docx(docx_path):
         defaults_used.append("Vs%=11.0")
     u_hv_nom = _float_match(r"变比\s*[\d.]+\s*kV\s*/\s*([\d.]+)\s*kV", full_text, 242.0,
                             defaults_log=defaults_used, field_label="主变高压额定kV")
-    tap_pct = _float_match(r"运行在\s*([+\-＋－]?\s*[\d.]+)%", full_text, 0.0,
-                           defaults_log=defaults_used, field_label="主变抽头%")
+    # 抽头：先认百分比（含全角＋－）；再认「主抽头/额定抽头/中间抽头」= 0.0%；
+    # 两者都没有才留到交互阶段让用户确认，不再静默塞 0.0 报警告。
+    tap_pct, tap_unknown = parse_tap_pct(full_text)
 
     transformers = []
     for i, u in enumerate(units):
@@ -221,9 +442,9 @@ def parse_docx(docx_path):
                           defaults_log=defaults_used, field_label="暂态仿真时长s")
     m_tf_line = re.search(r"[（(]1[)）][^\n]+", full_text)
     tf_desc = m_tf_line.group(0).strip() if m_tf_line else ""
-    m_fault_bus = re.search(r"(?:节点|#)(\d+)[^%\n]*?发电厂G[^%\n]*?([\d.]+)%", tf_desc)
-    fault_i_bus = f"Bus{m_fault_bus.group(1)}" if m_fault_bus else None
-    fault_pct = float(m_fault_bus.group(2)) if m_fault_bus else None
+    # 故障线路：节点X和节点Y / #X与#Y / 节点X和发电厂G 三种写法都认
+    fault_pair, fault_pct = parse_fault_desc(tf_desc or full_text)
+    fault_i, fault_j = (fault_pair[0][3:], fault_pair[1][3:]) if fault_pair else ("", "")
 
     # 9. 母线列表（默认布局坐标）
     default_pos = {
@@ -297,14 +518,17 @@ def parse_docx(docx_path):
         "transformers": transformers,
         "transient_fault": {
             "duration_s": tf_dur,
-            "line": f"L{m_fault_bus.group(1)}6_1 ({fault_i_bus} -> Bus6)" if m_fault_bus else "待核对",
+            "line": (f"L{fault_i}{fault_j}_1 ({fault_pair[0]} -> {fault_pair[1]})"
+                     if fault_pair else "待核对"),
             "location_pct": fault_pct if fault_pct is not None else 0.0,
             "sequence": [{"t_s": 0.0, "event": tf_desc}] if tf_desc else [],
         },
     }
     if defaults_used:
         cfg["_defaults"] = defaults_used
-    return cfg, fault_i_bus, fault_pct
+    if tap_unknown:
+        cfg["_tap_unknown"] = True
+    return cfg, fault_pair, fault_pct
 
 
 def _norm_node(tok):
@@ -317,7 +541,23 @@ def _norm_node(tok):
     return int(m.group(1))
 
 
-def make_corridor(i_num, j_num, length_km, fault_i_bus=None, fault_pct=None):
+def _pair_nums(fault_pair):
+    """('Bus1','Bus3') -> (1, 3)；也接受 (1,3) / None。"""
+    if not fault_pair:
+        return None
+    out = []
+    for x in fault_pair:
+        if isinstance(x, int):
+            out.append(x)
+        else:
+            m = re.search(r"\d+", str(x))
+            out.append(int(m.group()) if m else None)
+    if None in out or out[0] == out[1]:
+        return None
+    return tuple(sorted(out))
+
+
+def make_corridor(i_num, j_num, length_km, fault_pair=None, fault_pct=None):
     # 统一规范为小号在前（I小 -> J大），确保与 psasp-menu.exe 智能重命名 L<小><大>_1/_2 完全一致
     if i_num > j_num:
         i_num, j_num = j_num, i_num
@@ -329,12 +569,13 @@ def make_corridor(i_num, j_num, length_km, fault_i_bus=None, fault_pct=None):
         "length_km": float(length_km),
         "circuits": 2,
     }
-    if fault_i_bus and i_bus == fault_i_bus and j_bus == "Bus6" and fault_pct is not None:
+    fp = _pair_nums(fault_pair)
+    if fp and (i_num, j_num) == fp and fault_pct is not None:
         cor["fault_mark"] = f"{fault_pct:g}% 故障点"
     return cor
 
 
-def parse_lines_arg(lines_str, fault_i_bus, fault_pct):
+def parse_lines_arg(lines_str, fault_pair=None, fault_pct=None):
     cors = []
     for item in lines_str.split(","):
         item = item.strip()
@@ -343,30 +584,36 @@ def parse_lines_arg(lines_str, fault_i_bus, fault_pct):
         m = re.match(r"([#A-Za-z0-9]+)\s*[-–—]\s*([#A-Za-z0-9]+)\s*[:=\s]\s*([\d.]+)", item)
         if not m:
             raise ValueError(f"线路格式不对: '{item}'，应如 '1-2:20'")
-        cors.append(make_corridor(_norm_node(m.group(1)), _norm_node(m.group(2)), m.group(3), fault_i_bus, fault_pct))
+        cors.append(make_corridor(_norm_node(m.group(1)), _norm_node(m.group(2)),
+                                  m.group(3), fault_pair, fault_pct))
     return cors
 
 
-def prompt_corridors(fault_i_bus, fault_pct):
+def prompt_corridors(fault_pair=None, fault_pct=None):
     print("\n" + "=" * 62)
-    print("请对照弹出的拓扑图，输入双回线路的「起点 终点 长度(km)」")
-    print("  · 电厂 G 可以直接输入 G 或 6")
-    print("  · 支持一行全输完（逗号隔开），虚构示例（请按自己题目拓扑图填写）:")
+    print("对照弹出的拓扑图，输入双回线路的「起点 终点 长度(km)」")
+    print("  · 每条双回通道只输一次，程序自动生成 _1 / _2 两回")
+    print("  · 电厂 G 可写 G 或 6；一行可输多条（逗号/分号隔开）")
+    print("  · 示例（虚构，按自己题目拓扑图改）：")
     print("      1 2 15，1 3 18，2 4 14，4 5 16，5 G 22，3 G 25")
-    print("  · 也支持一行输一条；全部输完后直接按回车结束")
-    if fault_i_bus:
-        print(f"  · 提示: 暂态故障在 {fault_i_bus} -> Bus6 方向，该线路请把 {fault_i_bus.replace('Bus','')} 写在前面")
+    print("  · 一行输一条也行；输完直接回车结束，输入 q 放弃")
+    fp = _pair_nums(fault_pair)
+    if fp and fault_pct is not None:
+        print("  · 暂态故障在 Bus%d—Bus%d 的 %g%% 处，这条通道别忘了输" % (fp[0], fp[1], fault_pct))
     print("=" * 62)
     cors = []
     while True:
         try:
-            raw = input(f"  请输入线路（当前已有 {len(cors)} 条，直接回车结束）> ").strip()
+            raw = input(f"  请输入线路（已输 {len(cors)} 条，回车结束，q 放弃）> ").strip()
         except EOFError:
             break
+        if raw.lower() in ("q", "quit", "exit"):
+            print("  已放弃本次线路输入。")
+            return []
         if not raw:
             if cors:
                 break
-            print("  [!] 至少需要输入 1 条线路。")
+            print("  [!] 还没有任何线路：至少输 1 条，或输入 q 放弃。")
             continue
         # 支持中文/英文逗号或分号分隔多条线路
         chunks = [ch.strip() for ch in re.split(r"[,，;；]+", raw) if ch.strip()]
@@ -382,10 +629,49 @@ def prompt_corridors(fault_i_bus, fault_pct):
             except ValueError as e:
                 print(f"  [!] 跳过 '{ch}': {e}")
                 continue
-            c = make_corridor(i_n, j_n, length, fault_i_bus, fault_pct)
+            c = make_corridor(i_n, j_n, length, fault_pair, fault_pct)
             cors.append(c)
             print(f"      + [{len(cors)}] {c['prefix']}_1 / {c['prefix']}_2 ({c['i_bus']} -> {c['j_bus']}, {c['length_km']} km)")
     return cors
+
+
+def ask_tap_pct(cfg):
+    """Word 里既没有百分比也没有「主抽头」时，交互确认一次（回车=0.0%）。"""
+    if not cfg.get("_tap_unknown"):
+        return None
+    trs = cfg.get("transformers") or []
+    cur = trs[0].get("tap_pct", 0.0) if trs else 0.0
+    print("\n  题目里没写主变抽头（也没找到「主抽头 / 额定抽头 / 中间抽头」）。")
+    print("  多数题目就是主抽头 = 0.0%；若题目另给了百分比请照实填。")
+    while True:
+        try:
+            raw = input("  主变抽头%%（回车=%.1f，可输 +5 / -2.5）：" % cur).strip()
+        except EOFError:
+            raw = ""
+        if not raw:
+            val = cur
+            break
+        try:
+            val = float(_norm_sign(raw.replace("%", "").replace("％", "")))
+            break
+        except ValueError:
+            print("  [!] 不是数字，示例：0 / 5 / -2.5")
+    for t in trs:
+        t["tap_pct"] = val
+    cfg.pop("_tap_unknown", None)
+    print("  主变抽头 = %+.1f%%" % val)
+    return val
+
+
+def assume_default_tap(cfg):
+    """非交互路径（--lines）下抽头未知时的兜底：0.0% 并明确告知。"""
+    if not cfg.get("_tap_unknown"):
+        return None
+    for t in cfg.get("transformers") or []:
+        t["tap_pct"] = 0.0
+    cfg.pop("_tap_unknown", None)
+    print("  [!] 题目未写明主变抽头，非交互模式按 0.0% 处理（如需其他值请改 case JSON 的 tap_pct）")
+    return 0.0
 
 
 def main():
@@ -402,14 +688,15 @@ def main():
         print(f"[x] 找不到文件: {docx_path}", file=sys.stderr)
         sys.exit(1)
 
-    cfg, fault_i_bus, fault_pct = parse_docx(docx_path)
+    cfg, fault_pair, fault_pct = parse_docx(docx_path)
 
     print(f"[OK] 已从 Word 自动提取 90% 参数（题号: {cfg['case_id']}）:")
     print(f"  · 基准电压 : {cfg['base']['UB_HV_kV']} kV / {cfg['base']['UB_LV_kV']} kV")
     print(f"  · 负荷站点 : {len(cfg['loads']['items'])} 个（最小负荷系数 {cfg['loads']['min_load_factor']}）")
     print(f"  · 发电机组 : {len(cfg['generators']['units'])} 台（裕度 {cfg['generators']['reserve_ratio']*100:.0f}%, 厂用电 {cfg['generators']['aux_power_ratio']*100:.0f}%）")
     t0 = cfg["transformers"][0] if cfg["transformers"] else {}
-    print(f"  · 升压主变 : {len(cfg['transformers'])} 台（Vs%={t0.get('Vs_pct')}%, 抽头 {t0.get('tap_pct',0):+.1f}%）")
+    tap_note = "（待确认）" if cfg.get("_tap_unknown") else ""
+    print(f"  · 升压主变 : {len(cfg['transformers'])} 台（Vs%={t0.get('Vs_pct')}%, 抽头 {t0.get('tap_pct',0):+.1f}%{tap_note}）")
     print(f"  · 平衡节点 : Xd'={cfg['slack']['Xdp_pu']}, Tj={cfg['slack']['Tj_s']} s")
 
     if cfg.get("_defaults"):
@@ -417,14 +704,16 @@ def main():
         print("      " + "，".join(cfg["_defaults"]))
 
     if args.lines:
-        cfg["corridors"] = parse_lines_arg(args.lines, fault_i_bus, fault_pct)
+        assume_default_tap(cfg)
+        cfg["corridors"] = parse_lines_arg(args.lines, fault_pair, fault_pct)
     else:
+        ask_tap_pct(cfg)
         if not args.no_open:
-            img = extract_first_image(docx_path)
+            img = extract_first_image(docx_path, cfg.get("case_id"))
             if img and sys.platform == "win32":
                 print(f"[*] 正在打开 Word 中的拓扑图供对照: {img}")
                 os.startfile(str(img))
-        cfg["corridors"] = prompt_corridors(fault_i_bus, fault_pct)
+        cfg["corridors"] = prompt_corridors(fault_pair, fault_pct)
 
     script_dir = Path(__file__).resolve().parent
     out_json = Path(args.out_json) if args.out_json else (script_dir / "cases" / f"case_{cfg['case_id']}.json")

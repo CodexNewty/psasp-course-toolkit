@@ -112,6 +112,113 @@ class TestDocxToJson(unittest.TestCase):
         self.assertEqual(v3, 10.0)
         self.assertEqual(defaults, ["dur=10.0"])
 
+    def test_tap_pct_main_tap_and_percentage(self):
+        cases = [
+            ("变比10.5kV/242kV±2×2.5%，抽头运行在主抽头。", 0.0, False),
+            ("变比13.8kV/242kV±2×2.5%，抽头运行在＋5%抽头。", 5.0, False),
+            ("抽头运行在-5%抽头", -5.0, False),
+            ("抽头位于 2.5% 位置", 2.5, False),
+            ("本题没写抽头相关描述", 0.0, True),
+        ]
+        for text, want, unknown in cases:
+            val, unk = docx_to_json.parse_tap_pct(text)
+            self.assertAlmostEqual(val, want, places=6, msg=text)
+            self.assertEqual(unk, unknown, text)
+
+    def test_ask_tap_pct_prompts_only_when_unknown(self):
+        cfg = {"_tap_unknown": True,
+               "transformers": [{"tap_pct": 0.0}, {"tap_pct": 0.0}]}
+        with mock.patch("builtins.input", return_value="5"):
+            docx_to_json.ask_tap_pct(cfg)
+        self.assertEqual([t["tap_pct"] for t in cfg["transformers"]], [5.0, 5.0])
+        self.assertNotIn("_tap_unknown", cfg)
+
+        cfg2 = {"_tap_unknown": True, "transformers": [{"tap_pct": 0.0}]}
+        with mock.patch("builtins.input", return_value=""):
+            docx_to_json.ask_tap_pct(cfg2)
+        self.assertEqual(cfg2["transformers"][0]["tap_pct"], 0.0)
+
+        known = {"transformers": [{"tap_pct": 5.0}]}
+        with mock.patch("builtins.input", side_effect=AssertionError("不该提问")):
+            self.assertIsNone(docx_to_json.ask_tap_pct(known))
+
+    def test_fault_desc_supports_any_two_buses(self):
+        cases = [
+            ("（1）1s时，在节点1和节点3的线路50%处发生两相接地故障，1.3s时故障切除",
+             ("Bus1", "Bus3"), 50.0),
+            ("在#2与#5的线路30%处发生短路", ("Bus2", "Bus5"), 30.0),
+            ("（1）2s时，在节点3和发电厂G的线路40%处发生两相接地故障", ("Bus3", "Bus6"), 40.0),
+            ("在节点5和G的线路70%处发生单相接地故障", ("Bus5", "Bus6"), 70.0),
+            ("本题没有暂态故障描述", None, None),
+        ]
+        for text, pair, pct in cases:
+            got_pair, got_pct = docx_to_json.parse_fault_desc(text)
+            self.assertEqual(got_pair, pair, text)
+            if pct is None:
+                self.assertIsNone(got_pct)
+            else:
+                self.assertAlmostEqual(got_pct, pct, places=6)
+
+    def test_corridor_fault_mark_for_non_g_pair(self):
+        c = docx_to_json.make_corridor(3, 1, 20, ("Bus1", "Bus3"), 50.0)
+        self.assertEqual(c["prefix"], "L13")
+        self.assertEqual(c["i_bus"], "Bus1")
+        self.assertEqual(c["fault_mark"], "50% 故障点")
+        other = docx_to_json.make_corridor(2, 4, 10, ("Bus1", "Bus3"), 50.0)
+        self.assertNotIn("fault_mark", other)
+        no_fault = docx_to_json.make_corridor(1, 3, 20, None, None)
+        self.assertNotIn("fault_mark", no_fault)
+
+    def test_png_flatten_white_pure_python(self):
+        import struct
+        import zlib
+
+        def chunk(tag, data):
+            return (struct.pack(">I", len(data)) + tag + data
+                    + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF))
+
+        # 2x2 RGBA：全透明 / 半透明红 / 不透明黑 / 全透明
+        rows = [
+            bytes([0, 0, 0, 0, 255, 0, 0, 128]),
+            bytes([0, 0, 0, 255, 255, 255, 255, 0]),
+        ]
+        raw = b"".join(b"\x00" + r for r in rows)
+        src_png = (b"\x89PNG\r\n\x1a\n"
+                   + chunk(b"IHDR", struct.pack(">IIBBBBB", 2, 2, 8, 6, 0, 0, 0))
+                   + chunk(b"IDAT", zlib.compress(raw))
+                   + chunk(b"IEND", b""))
+
+        with tempfile.TemporaryDirectory() as td:
+            src = Path(td) / "in.png"
+            dst = Path(td) / "out.png"
+            src.write_bytes(src_png)
+            self.assertTrue(docx_to_json._png_flatten_white(src, dst))
+
+            blob = dst.read_bytes()
+            pos, idat, ihdr = 8, b"", None
+            while pos < len(blob):
+                size = struct.unpack(">I", blob[pos:pos + 4])[0]
+                tag = blob[pos + 4:pos + 8]
+                body = blob[pos + 8:pos + 8 + size]
+                if tag == b"IHDR":
+                    ihdr = struct.unpack(">IIBBBBB", body)
+                elif tag == b"IDAT":
+                    idat += body
+                pos += 12 + size
+            width, height, depth, ctype = ihdr[0], ihdr[1], ihdr[2], ihdr[3]
+            self.assertEqual((width, height, depth, ctype), (2, 2, 8, 2))  # RGB 无 alpha
+            data = zlib.decompress(idat)
+            stride = width * 3
+
+            def px(x, y):
+                base = y * (stride + 1) + 1 + x * 3
+                return tuple(data[base:base + 3])
+
+            self.assertEqual(px(0, 0), (255, 255, 255))     # 透明 -> 白
+            self.assertEqual(px(1, 0), (255, 127, 127))     # 半透明红压白
+            self.assertEqual(px(0, 1), (0, 0, 0))           # 不透明黑保留
+            self.assertEqual(px(1, 1), (255, 255, 255))
+
 
 class TestPsaspDataSafety(unittest.TestCase):
     def test_all_5_tables_rec_len(self):

@@ -1672,11 +1672,18 @@ def docx_flow(db=None, initial=None):
     if cfg.get("_defaults"):
         print("  [!] 以下字段在 Word 中未匹配到，已使用默认值（请务必核对生成的 JSON）：")
         print("      %s" % "，".join(cfg["_defaults"]))
+    if cfg.get("_tap_unknown"):
+        try:
+            d2j.ask_tap_pct(cfg)
+        except (EOFError, KeyboardInterrupt):
+            print("\n  已取消。")
+            pause()
+            return
     if not units or not loads:
         print("  [!] 没识别到机组/负荷，题目格式可能不匹配（仍可继续，但请核对生成的 JSON）")
 
     try:
-        img = d2j.extract_first_image(p)
+        img = d2j.extract_first_image(p, cfg.get("case_id"))
         if img:
             os.startfile(str(img))
             print("  已弹出拓扑图：%s" % img)
