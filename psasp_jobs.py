@@ -29,6 +29,7 @@ PSASP 7.4 一键写入计算作业配置（N-1 / N-2 + 三相短路 + 暂态稳�
 
 import argparse
 import json
+import os
 import re
 import shutil
 import socket
@@ -631,10 +632,11 @@ def main():
     ap.add_argument("--faults", help="故障序列，如 '2.0-2.2:ABG,2.5-2.8:ABG,2.8-10.0:OPEN'")
     ap.add_argument("--line-limit", type=int, default=80, help="N-1/N-2 监视阈值%%（默认 80）")
     ap.add_argument("--yes", action="store_true", help="确认正式写入（不加则仅预演）")
+    ap.add_argument("--force", action="store_true", help="跳过环境检查（仅用于离线副本测试）")
     args = ap.parse_args()
     return run_jobs(args.db, case=args.case, lf_job=args.lf_job, duration=args.duration,
                     fault_line=args.fault_line, fault_pct=args.fault_pct, faults=args.faults,
-                    line_limit=args.line_limit, write=args.yes)
+                    line_limit=args.line_limit, write=args.yes, force=args.force)
 
 
 if __name__ == "__main__":

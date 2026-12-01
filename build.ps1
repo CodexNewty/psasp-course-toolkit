@@ -48,6 +48,7 @@ Invoke-Native "打包 psasp-data" {
         --name psasp-data `
         --paths . `
         --hidden-import psasp_jobs `
+    --hidden-import psasp_lf_jobs `
         --add-data "templates;templates" `
         psasp_data.py 2>&1
 }
@@ -59,6 +60,7 @@ Invoke-Native "打包 psasp-menu" {
         --paths . `
         --hidden-import slg_layout `
         --hidden-import psasp_jobs `
+    --hidden-import psasp_lf_jobs `
         --hidden-import docx_to_json `
         --hidden-import psasp_calc `
         --hidden-import docx `

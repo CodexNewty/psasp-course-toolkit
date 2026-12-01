@@ -45,6 +45,7 @@ psasp-course-toolkit/
 ├── docx_to_json.py                  # Word 题目半自动解析器（拖拽可用）
 ├── psasp_calc.py                    # 通用标幺值算参 + CSV/JSON 导出 + 蓝图生成
 ├── psasp_data.py                    # PSASP 7.4 MyISAM 直读直写核心 CLI
+├── psasp_lf_jobs.py                 # 一键生成方案 1 + 大/小方式潮流作业与独立快照表
 ├── psasp_jobs.py                    # 一键写入 N-1/N-2、国标三相短路与暂态稳定故障作业
 ├── psasp_menu.py                    # 交互式菜单（可打包为 psasp-menu.exe）
 ├── slg_layout.py                    # 单线图布局辅助模块
