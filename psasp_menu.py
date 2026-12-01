@@ -531,6 +531,9 @@ def apply_json(db, t, text=None, label=""):
         for m in missing:
             print("      %s" % m)
         print("\n  现有名字举例：%s" % "、".join(list(index)[:6]))
+        print("\n  提示：这是一份包含多种元件的总 JSON 时，用 7 → 2 先挑类型"
+              "（会自动筛出该类），")
+        print("        或 7 → 1 自动分派整份写入。本页只接受单表 JSON。")
         pause()
         return
     if badfield:
@@ -961,6 +964,37 @@ def build_json_jobs(db, data):
     return jobs, unknown, ambiguous
 
 
+def classify_json_names(db, data):
+    """{名字: 字段} → ({表名: [名字...]}, 未识别名字)。同名跨表按字段判断归属。"""
+    tables = {}
+    for name in ORDER:
+        tt = core.Table(name)
+        if not (db / (tt.spec["file"] + ".MYD")).exists():
+            continue
+        try:
+            recs, _ = tt.read(db)
+        except SystemExit:
+            continue
+        tables[name] = (tt, {r[tt.key[0]] for r in recs})
+    groups, unknown = {}, []
+    for key, fields in data.items():
+        key = str(key).strip()
+        hits = [tn for tn, (_tt, names) in tables.items() if key in names]
+        if len(hits) > 1 and isinstance(fields, dict):
+            cand = []
+            for tn in hits:
+                tt = tables[tn][0]
+                if any(_map_field(tt, str(f)) in tt.write for f in fields):
+                    cand.append(tn)
+            if len(cand) == 1:
+                hits = cand
+        if len(hits) != 1:
+            unknown.append(key)
+            continue
+        groups.setdefault(hits[0], []).append(key)
+    return groups, unknown
+
+
 def write_multi(db, jobs):
     """一次停服务，全表预检后逐表备份写入并回读校验。"""
     total = sum(len(c) for _t, c, _e in jobs)
@@ -1153,17 +1187,43 @@ def import_json_flow(db):
         apply_json_all(db, data, label)
         return
 
+    groups, unknown = classify_json_names(db, data)
+    counts = {tn: len(keys) for tn, keys in groups.items()}
     print()
-    print("  这个 JSON 对应哪种元件？")
+    print("  这个 JSON 里有哪些元件？")
     for i, name in enumerate(ORDER, 1):
-        print("    %d) %s" % (i, core.TABLES[name]["cn"]))
-    sel3 = ask_num("请选择 [1-5]：", [1, 2, 3, 4, 5], "输入 1 = 母线")
+        mark = "（%d 条）" % counts[name] if counts.get(name) else ""
+        print("    %d) %s  %s" % (i, core.TABLES[name]["cn"], mark))
+    sel3 = ask_num("请选择 [1-5]：", [1, 2, 3, 4, 5], "输入 2 = 只导入交流线")
     name = ORDER[int(sel3) - 1]
+    cn = core.TABLES[name]["cn"]
     if not (db / (core.TABLES[name]["file"] + ".MYD")).exists():
-        print("\n  [!] 这个工程里没有「%s」表。" % core.TABLES[name]["cn"])
+        print("\n  [!] 这个工程里没有「%s」表。" % cn)
         pause()
         return
-    apply_json(db, core.Table(name), text, label=label)
+    picked_keys = groups.get(name, [])
+    if not picked_keys:
+        print("\n  [x] 这个文件里没有「%s」的条目。" % cn)
+        if counts:
+            print("      文件组成为：%s"
+                  % "、".join("%s %d 条" % (core.TABLES[tn]["cn"], n)
+                              for tn, n in counts.items()))
+            print("      → 想整份写入：回上一步选 1) 自动分派")
+            print("      → 想写别的类型：重新选对应的编号")
+        else:
+            print("      文件里的名字在本工程里一个都找不到（工程选错了？）")
+        if unknown:
+            print("      另有 %d 个名字无法归类：%s"
+                  % (len(unknown), "、".join(unknown[:6])))
+        pause()
+        return
+    picked = {k: data[k] for k in picked_keys}
+    skipped = sum(n for tn, n in counts.items() if tn != name) + len(unknown)
+    if skipped:
+        print("\n  [i] 只导入 %d 条「%s」；文件里另有 %d 条其它元件/未识别名字，已忽略。"
+              % (len(picked), cn, skipped))
+    apply_json(db, core.Table(name), json.dumps(picked, ensure_ascii=False, indent=2),
+               label=label)
 
 
 def _layout_target(db):
