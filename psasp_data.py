@@ -2322,6 +2322,85 @@ def cmd_import(args):
             warn("服务没起来，请执行：net start %s" % CFG["service"])
 
 
+def cmd_lf_jobs(args):
+    """lf-jobs：大方式写入 BASIC → 方案1 + 作业_1(大) + 作业_2(小) 与独立快照。"""
+    try:
+        import psasp_lf_jobs as lf
+    except Exception as e:
+        die("缺少 psasp_lf_jobs.py（或导入失败）：%s" % e)
+
+    db = find_db_dir(args.db, for_write=True)
+    for p, label in ((args.big, "大方式"), (args.small, "小方式")):
+        if p and not Path(p).is_file():
+            die("找不到%s JSON：%s" % (label, p))
+
+    jobs = []
+    if args.big:
+        try:
+            data = json.loads(Path(args.big).read_text(encoding="utf-8-sig"))
+        except Exception as e:
+            die("大方式 JSON 解析失败：%s" % e)
+        if not isinstance(data, dict) or not data:
+            die('大方式 JSON 顶层必须是对象，形如 {"L12_1": {"R1": 0.00143}}')
+        jobs, unknown, ambiguous = plan_json_jobs(db, data)
+        if unknown:
+            die("这些名字在库里找不到，整批不写：\n    " + "\n    ".join(unknown[:20]))
+        if ambiguous:
+            die("这些名字在多张表里都有且字段无法区分：\n    "
+                + "\n    ".join("%s（%s）" % (k, "/".join(h)) for k, h in ambiguous[:20]))
+        err = [(t, e) for t, _c, e in jobs if e]
+        if err:
+            die("；".join("%s：%s" % (TABLES[t.name]["cn"], e[0]) for t, e in err[:3]))
+        jobs = [(t, c) for t, c, _e in jobs if c]
+        if jobs:
+            print("大方式先写入 BASIC：")
+            for t, c in jobs:
+                print("    %-10s %3d 处" % (TABLES[t.name]["cn"], len(c)))
+    else:
+        print("[i] 没给 --big，BASIC 保持原样，只生成快照。")
+
+    common = dict(big_json=args.big, small_json=args.small,
+                  big_name=args.big_name, small_name=args.small_name,
+                  scheme_name=args.scheme, myisamchk_exe=_myisamchk(), port=CFG["port"],
+                  backup_root=str(app_dir() / "backups"))
+
+    rc = lf.run_lf_jobs(str(db), write=False, **common)
+    if rc:
+        die("预演失败（返回码 %d）" % rc)
+    if not args.yes:
+        return
+
+    if not guard_write(args.force, args.stop_service, db,
+                       jobs[0][0] if jobs else Table("generat")):
+        return
+    try:
+        for t, c in jobs:
+            bak = backup(db, t, "before_lf_basic_%s" % t.name)
+            print("[*] BASIC·%s：备份 %s" % (TABLES[t.name]["cn"], bak.name))
+            write_changes(db, t, c)
+            recs2, _ = t.read(db)
+            idx = {tuple(r[k] for k in t.key): r for r in recs2}
+            wrong = [x for x in c
+                     if t.fmt(x["field"], idx[x["key"]][x["field"]]) != x["new_s"]]
+            if wrong:
+                die("%s 有 %d 处校验不符，请 restore %s"
+                    % (TABLES[t.name]["cn"], len(wrong), bak))
+            print("[√] BASIC·%s：%d 处写入成功" % (TABLES[t.name]["cn"], len(c)))
+
+        rc = lf.run_lf_jobs(str(db), write=True, force=args.force, **common)
+        if rc:
+            die("潮流作业生成失败（返回码 %d）" % rc)
+        print("\n[√] 方案 %s + %s(大) + %s(小) 已生成，共写入并校验快照表。"
+              % (args.scheme, args.big_name, args.small_name))
+    finally:
+        if db_port_open() is not True:
+            print("[*] 正在启动数据库服务 ...")
+            if service_start():
+                print("[√] 服务已启动，可以直接打开 PSASP。")
+            else:
+                warn("服务没起来，请执行：net start %s" % CFG["service"])
+
+
 def cmd_restore(args, t):
     src = Path(args.backup)
     if not src.is_dir():
@@ -2407,6 +2486,17 @@ def main(default_table=None):
         p.add_argument("json", help="JSON 文件路径")
         add_common(p)
         p.set_defaults(func=lambda a: cmd_import(a))
+
+        p = sub.add_parser("lf-jobs", help="生成 方案1 + 作业_1(大)/作业_2(小) 及独立快照")
+        p.add_argument("--big", help="大方式改值 JSON（先写入 BASIC）")
+        p.add_argument("--small", help="小方式改值 JSON")
+        p.add_argument("--big-name", dest="big_name", default="作业_1",
+                       help="大方式潮流作业名（默认 作业_1）")
+        p.add_argument("--small-name", dest="small_name", default="作业_2",
+                       help="小方式潮流作业名（默认 作业_2）")
+        p.add_argument("--scheme", default="1", help="方案名（默认 1）")
+        add_common(p)
+        p.set_defaults(func=lambda a: cmd_lf_jobs(a))
 
     for name in tables:
         cn = TABLES[name]["cn"]

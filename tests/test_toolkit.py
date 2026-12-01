@@ -21,6 +21,7 @@ import docx_to_json
 import psasp_calc
 import psasp_data
 import psasp_jobs
+import psasp_lf_jobs
 import slg_layout
 
 
@@ -218,6 +219,22 @@ class TestDocxToJson(unittest.TestCase):
             self.assertEqual(px(1, 0), (255, 127, 127))     # 半透明红压白
             self.assertEqual(px(0, 1), (0, 0, 0))           # 不透明黑保留
             self.assertEqual(px(1, 1), (255, 255, 255))
+
+
+class TestLfJobs(unittest.TestCase):
+    def test_signature_defaults(self):
+        import inspect
+        sig = inspect.signature(psasp_lf_jobs.run_lf_jobs)
+        for k in ("db", "big_json", "small_json", "big_name", "small_name",
+                  "scheme_name", "write", "force", "myisamchk_exe", "port", "backup_root"):
+            self.assertIn(k, sig.parameters)
+        self.assertEqual(sig.parameters["big_name"].default, "作业_1")
+        self.assertEqual(sig.parameters["small_name"].default, "作业_2")
+        self.assertFalse(sig.parameters["write"].default)
+
+    def test_missing_tables_returns_2(self):
+        with tempfile.TemporaryDirectory() as td:
+            self.assertEqual(psasp_lf_jobs.run_lf_jobs(Path(td), write=False), 2)
 
 
 class TestAclineNormalize(unittest.TestCase):

@@ -24,7 +24,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import psasp_data as core  # noqa: E402
 
-VERSION = "1.1.2"
+VERSION = "1.2.0"
 
 # 单线图排版模块：优先 exe 同级（打包后已内嵌，源码运行时才需要），可用 PSASP_LAYOUT_DIR 指定
 for _cand in (core.app_dir(),
@@ -43,6 +43,11 @@ try:
     import psasp_jobs as jobs_mod  # noqa: E402
 except Exception:
     jobs_mod = None
+
+try:
+    import psasp_lf_jobs as lf_mod  # noqa: E402
+except Exception:
+    lf_mod = None
 
 try:
     import docx_to_json as d2j  # noqa: E402
@@ -297,9 +302,17 @@ ORDER = ["bus", "acline", "t2w", "generat", "load"]
 
 def choose_table(db):
     cls()
-    print("【2/3】选择元件类型")
+    print("【2/3】选择功能")
     print()
-    for i, name in enumerate(ORDER, 1):
+    print("── 主流程（按顺序 1 → 5 做完课设）──")
+    print(" 1) 从题目 Word 一键算参（生成 case json + 大/小方式改值 JSON）")
+    print(" 2) 智能重命名（交流线 / 变压器 / 发电机 / 负荷，含方向翻转）")
+    print(" 3) 一键灌入参数并生成大/小方式潮流作业（方案 1 + 作业_1 + 作业_2）")
+    print(" 4) 一键写入计算作业（N-1 / N-2 / 国标短路 / 暂态故障）")
+    print(" 5) 整理单线图标签位置（截图美化，防压图标 / 字叠字）")
+    print(" 6) 单独导入 JSON 改数值（大方式 / 小方式，单次微调）")
+    print("── 单表查看与编辑（高级）──")
+    for i, name in enumerate(ORDER, 7):
         spec = core.TABLES[name]
         f = db / (spec["file"] + ".MYD")
         if f.exists():
@@ -307,37 +320,35 @@ def choose_table(db):
             info = "%d 条" % n
         else:
             info = "本工程没有"
-        print("  %d) %-10s %-8s %s" % (i, name, spec["cn"], info))
-    print("  6) 智能重命名（自动检测交流线 / 变压器）")
-    print("  7) 导入 JSON 改数值（从 psasp_auto 目录选文件）")
-    print("  8) 整理单线图标签位置（压图标 / 字叠字）")
-    print("  9) 一键写入计算作业（N-1 / N-2 / 国标短路 / 暂态故障）")
-    print(" 10) 重新选工程")
-    print(" 11) 从题目 Word 一键算参（粘贴路径 / 把 Word 拖到 exe 图标上）")
+        print("%2d) %-10s %-8s %s" % (i, name, spec["cn"], info))
+    print(" 12) 重新选工程")
     print("  0) 退出")
     print()
-    sel = ask_num("请选择 [0-11]：", list(range(0, 12)),
-                  "输入 1 = 母线，9 = 写作业，11 = Word 算参")
+    sel = ask_num("请选择 [0-12]：", list(range(0, 13)),
+                  "输入 1 = Word 算参，3 = 生成潮流作业，7 = 母线表")
     if sel == "0":
         return None, None
-    if sel == "10":
+    if sel == "12":
         return "back", None
-    if sel == "11":
+    if sel == "1":
         docx_flow(db)
         return "again", None
-    if sel == "6":
+    if sel == "2":
         smart_rename(db)
         return "again", None
-    if sel == "7":
-        import_json_flow(db)
+    if sel == "3":
+        lf_jobs_flow(db)
         return "again", None
-    if sel == "8":
-        layout_flow(db)
-        return "again", None
-    if sel == "9":
+    if sel == "4":
         jobs_flow(db)
         return "again", None
-    name = ORDER[int(sel) - 1]
+    if sel == "5":
+        layout_flow(db)
+        return "again", None
+    if sel == "6":
+        import_json_flow(db)
+        return "again", None
+    name = ORDER[int(sel) - 7]
     if not (db / (core.TABLES[name]["file"] + ".MYD")).exists():
         print("\n  [!] 这个工程里没有「%s」表。" % core.TABLES[name]["cn"])
         pause()
@@ -531,9 +542,9 @@ def apply_json(db, t, text=None, label=""):
         for m in missing:
             print("      %s" % m)
         print("\n  现有名字举例：%s" % "、".join(list(index)[:6]))
-        print("\n  提示：这是一份包含多种元件的总 JSON 时，用 7 → 2 先挑类型"
+        print("\n  提示：这是一份包含多种元件的总 JSON 时，用 6 → 2 先挑类型"
               "（会自动筛出该类），")
-        print("        或 7 → 1 自动分派整份写入。本页只接受单表 JSON。")
+        print("        或 6 → 1 自动分派整份写入。本页只接受单表 JSON。")
         pause()
         return
     if badfield:
@@ -1358,6 +1369,153 @@ def _list_cases():
     return out
 
 
+def _pick_json_file(title, keyword, exclude=None):
+    """从 JSON 目录里挑一个文件名含关键字的 JSON（大方式 / 小方式）。"""
+    files = [f for f in list_json_files() if keyword in f.name and f != exclude]
+    if not files:
+        print("\n  [x] 没找到文件名含「%s」的 JSON。" % keyword)
+        print("      先用菜单 1) 从题目 Word 一键算参生成；文件目录：%s" % JSON_DIR)
+        return None
+    print("\n  可用%s文件：" % title)
+    for i, f in enumerate(files, 1):
+        try:
+            rel = f.relative_to(JSON_DIR)
+        except ValueError:
+            rel = f.name
+        print("    %d) %s" % (i, rel))
+    print("    0) 返回")
+    sel = ask_num("  请选择：", [0] + list(range(1, len(files) + 1)),
+                  "输入 1 = 第一个文件")
+    if sel == "0":
+        return None
+    return files[int(sel) - 1]
+
+
+def lf_jobs_flow(db):
+    """一键：大方式写入 BASIC → 生成 方案1 + 作业_1(大) + 作业_2(小) 与独立快照。"""
+    cls()
+    print("【一键灌入参数 + 生成大/小方式潮流作业】")
+    print()
+    if lf_mod is None:
+        print("  [x] 找不到 psasp_lf_jobs 模块，这个功能不可用。")
+        pause()
+        return
+    print("  目标工程：%s" % db)
+    print("  ① 大方式改值先写入 BASIC（母线 / 线路 / 变压器 / 发电机 / 负荷）")
+    print("  ② 生成 方案 1 + 作业_1（大方式）+ 作业_2（小方式），各自独立快照 ls_*_1 / ls_*_2")
+    print("  ③ myisamchk -r 重建索引 + -e -s 校验")
+    big = _pick_json_file("大方式", "大方式")
+    if not big:
+        pause()
+        return
+    small = _pick_json_file("小方式", "小方式", exclude=big)
+    if not small:
+        pause()
+        return
+
+    try:
+        data = json.loads(big.read_text(encoding="utf-8-sig"))
+    except Exception as e:
+        print("\n  [x] 大方式 JSON 解析失败：%s" % e)
+        pause()
+        return
+    if not isinstance(data, dict) or not data:
+        print("\n  [x] 大方式 JSON 最外层要是对象 {\"名字\": {\"字段\": 值}}")
+        pause()
+        return
+
+    jobs, unknown, ambiguous = build_json_jobs(db, data)
+    jobs = [j for j in jobs if j[1]]
+    errs = [(tt, e) for tt, _c, e in jobs if e]
+    if unknown or ambiguous or errs:
+        print("\n  [x] 大方式 JSON 有对不上的条目，整批不写（防止写错元件）：")
+        for k in unknown[:10]:
+            print("      库里没有：%s" % k)
+        for k, hits in ambiguous[:5]:
+            print("      同名跨表分不清：%s（%s）" % (k, "、".join(core.TABLES[h]["cn"] for h in hits)))
+        for tt, e in errs[:5]:
+            print("      %s：%s" % (core.TABLES[tt.name]["cn"], "；".join(e[:3])))
+        pause()
+        return
+
+    total = sum(len(c) for _tt, c, _e in jobs)
+    print("\n  大方式写入 BASIC（%d 处改动）：" % total)
+    if jobs:
+        for tt, changes, _e in jobs:
+            sample = "、".join(sorted({c["key"][0] for c in changes})[:4])
+            print("    %-8s %3d 处（如 %s）" % (core.TABLES[tt.name]["cn"], len(changes), sample))
+    else:
+        print("    BASIC 的值已经和这份 JSON 一致，不需要改动。")
+    print("\n  将生成：方案 1、作业_1（大方式）、作业_2（小方式），两套独立快照。")
+    print("  写入前需要关闭 PSASP、停 MySQL 服务（写完自动起回来）。")
+
+    if not ask_yes("\n  按上面的计划写入 BASIC 并生成作业", default=True):
+        print("  已取消。")
+        pause()
+        return
+    pr = core.psasp_running()
+    if pr is not False:
+        print("\n  [x] %s" % ("PSASP 还开着，请先关闭软件再写入。" if pr is True
+                              else "无法确认 PSASP 是否已关闭（tasklist 失败），安全起见拒绝写入。"))
+        pause()
+        return
+
+    stop = False
+    if core.db_port_open() is True:
+        if not is_admin():
+            print("\n  [!] 当前不是管理员身份，停不了服务。")
+            if ask_yes("  以管理员身份重新启动本程序"):
+                if relaunch_as_admin():
+                    sys.exit(0)
+            pause()
+            return
+        if not ask_service():
+            pause()
+            return
+        stop = True
+
+    print()
+    try:
+        guard_t = jobs[0][0] if jobs else core.Table("generat")
+        if not core.guard_write(False, stop, db, guard_t):
+            print("\n  [x] 环境检查未通过，未写盘。")
+            pause()
+            return
+        for tt, changes, _e in jobs:
+            bak = core.backup(db, tt, "before_lf_basic_%s" % tt.name)
+            core.write_changes(db, tt, changes)
+            recs2, _ = tt.read(db)
+            idx = {tuple(r[k] for k in tt.key): r for r in recs2}
+            bad = [c for c in changes
+                   if tt.fmt(c["field"], idx[c["key"]][c["field"]]) != c["new_s"]]
+            if bad:
+                print("  [x] BASIC·%s 有 %d 处校验不符，请 restore %s"
+                      % (core.TABLES[tt.name]["cn"], len(bad), bak))
+                pause()
+                return
+            print("  [√] BASIC·%s：%d 处已写入" % (core.TABLES[tt.name]["cn"], len(changes)))
+
+        rc = lf_mod.run_lf_jobs(str(db), big_json=str(big), small_json=str(small),
+                                write=True, force=False,
+                                myisamchk_exe=core._myisamchk(), port=core.CFG["port"],
+                                backup_root=str(core.app_dir() / "backups"))
+        if rc:
+            print("\n  [x] 潮流作业生成失败（返回码 %d），请按上面的提示处理。" % rc)
+        else:
+            print("\n  [√] 方案 1 + 作业_1 + 作业_2 已生成。")
+            print("      打开 PSASP 后直接点「计算」连跑大/小方式（不要点“刷新”）。")
+    except SystemExit:
+        print("\n  [x] 写入被中止。")
+    finally:
+        if stop or core.db_port_open() is not True:
+            print("  [*] 正在启动数据库服务 ...")
+            if core.service_start():
+                print("  [√] 服务已启动，可以直接打开 PSASP。")
+            else:
+                print("  [!] 服务没起来，请手动执行：net start %s" % core.CFG["service"])
+    pause()
+
+
 def jobs_flow(db):
     """一键写入 N-1 / N-2 / 国标三相短路 / 暂态稳定故障作业。"""
     cls()
@@ -1835,7 +1993,7 @@ def docx_flow(db=None, initial=None):
     print("      参数总表  ：%s" % Path(md).name)
     if png:
         print("      建模蓝图  ：%s" % Path(png).name)
-    print("\n  下一步：回到菜单用 7) 导入 JSON 改数值，选大/小方式改值文件。")
+    print("\n  下一步：回到菜单用 3) 一键灌入参数并生成潮流作业（单表微调用 6) 导入 JSON）。")
     pause()
 
 
