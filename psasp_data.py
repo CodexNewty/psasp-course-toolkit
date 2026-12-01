@@ -2063,6 +2063,41 @@ def plan_json_jobs(db, data):
     return jobs, unknown, ambiguous
 
 
+def cmd_jobs(args):
+    """一键写入 N-1 / N-2 / 国标三相短路 / 暂态稳定故障作业。"""
+    try:
+        import psasp_jobs
+    except Exception as e:
+        die("找不到 psasp_jobs 模块：%s" % e)
+
+    db = find_db_dir(args.db, for_write=True)
+    plan = dict(case=args.case, lf_job=args.lf_job, duration=args.duration,
+                fault_line=args.fault_line, fault_pct=args.fault_pct,
+                faults=args.faults, line_limit=args.line_limit,
+                backup_root=str(app_dir() / "backups"))
+
+    rc = psasp_jobs.run_jobs(db, write=False, **plan)
+    if rc:
+        die("预演中断（返回码 %d）" % rc)
+    if not args.yes:
+        print("\n确认后加 --yes 真正写入（必要时再配 --stop-service）。")
+        return
+
+    if not guard_write(args.force, args.stop_service, db, Table("bus")):
+        return
+    print()
+    rc = psasp_jobs.run_jobs(db, write=True, quiet=True, force=args.force, **plan)
+    if rc:
+        die("写入失败（返回码 %d），请按上面的提示处理。" % rc)
+
+    if db_port_open() is not True:
+        print("[*] 正在启动数据库服务 ...")
+        if service_start():
+            print("[√] 服务已启动，可以直接打开 PSASP。")
+        else:
+            warn("服务没起来，请执行：net start %s" % CFG["service"])
+
+
 def cmd_import(args):
     """import <file.json>：一个文件可含多张表，按名字自动分派后写入。"""
     path = Path(args.json)
@@ -2194,6 +2229,19 @@ def main(default_table=None):
         p.add_argument("--save", action="store_true", help="把找到的第一个写入配置")
         p.add_argument("--db", help=argparse.SUPPRESS, default=argparse.SUPPRESS)
         p.set_defaults(func=lambda a: cmd_find(a))
+
+        p = sub.add_parser("jobs", help="写入 N-1 / N-2 / 国标短路 / 暂态故障作业")
+        p.add_argument("--case", help="题目 JSON（自动读取暂态故障参数）")
+        p.add_argument("--lf-job", dest="lf_job", default="作业_1",
+                       help="基准潮流作业名（默认 作业_1）")
+        p.add_argument("--duration", type=float, help="暂态总时长(s)")
+        p.add_argument("--fault-line", dest="fault_line", help="故障线路名，如 L36_1")
+        p.add_argument("--fault-pct", dest="fault_pct", type=int, help="故障位置 K%%")
+        p.add_argument("--faults", help="故障序列，如 2.0-2.2:ABG,2.5-2.8:ABG,2.8-10.0:OPEN")
+        p.add_argument("--line-limit", dest="line_limit", type=int, default=80,
+                       help="N-1/N-2 监视阈值%% (默认 80)")
+        add_common(p)
+        p.set_defaults(func=lambda a: cmd_jobs(a))
 
         p = sub.add_parser("import", help="导入改值 JSON（可跨表，按名字自动分派）")
         p.add_argument("json", help="JSON 文件路径")

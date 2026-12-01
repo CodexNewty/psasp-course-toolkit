@@ -23,8 +23,18 @@
    - 支持 **母线 `bus`、交流线 `acline`、双绕组变压器 `t2w`、发电机 `generat`、负荷 `load`** 全部 5 张 MyISAM 定长表；
    - 内置 **智能重命名（`autoname`）** 与 **变压器方向检测翻转（`--fix-direction`）**，搭空骨架时连线路和主变的名字都不用手改；
    - 三重安全闸门：**进程/端口检测 → 写前自动备份 → 原子替换 + 回读校验**，支持一条命令 `restore` 回滚。
-4. **一键写入 4 项计算作业配置（`psasp_jobs.py`）**：
-   - 基于已算好的大方式潮流（`作业_1`），直接一键写入 **N-1（`N1_Check`）、自动配对全部同塔双回的 N-2（`N2_Check`）、国标 GB/T 15544 三相短路（`作业1`）及多段暂态稳定故障序列（`作业_1`）**，并自动调用 `myisamchk -rq` 重建索引，打开 PSASP 直接点“计算”即可！
+4. **题目 Word 一键算参（菜单 11，内置 `docx_to_json.py` + `psasp_calc.py`）**：
+   - 给题目 `.docx` 四种方式：`Ctrl+V` 粘贴 / 输入 `v` 读剪贴板 / 直接回车自动扫描（工程目录·桌面·下载·文档）/ 把 Word 拖到 `psasp-menu.exe` 图标上（管理员窗口收不到拖放，这是 Windows 的 UIPI 限制）；
+   - 自动提取 90% 参数 → 弹出拓扑图 → 手补 6 条双回线长；
+   - 直接生成 `cases/case_<题号>.json`、`output/<题号>/` 下的参数总表、7 份 CSV、大/小方式改值 JSON；
+   - **不依赖系统 Python**，也不需要 matplotlib（缺了只跳过建模参考图）。
+
+5. **计算作业一键写入（`psasp_jobs.py`）**：
+   - 静态安全：全网 N-1 + 自动配对全部同塔双回 N-2；
+   - 三相短路：基于方案 → `作业_1`，ABC 全网母线，国标 GB/T 15544（C=1.1）；
+   - 暂态稳定：总时长 + 故障线路/K% + 多段短路与切线序列；
+   - 新工程缺 `sa_*` 表时用内置模板自动补齐，**不需要先在 PSASP 里点开一次静态安全分析**；
+   - 写完自动 `myisamchk -rq` 重建索引，打开 PSASP 直接点“计算”即可。
 
 ---
 
@@ -91,10 +101,20 @@ python psasp_calc.py cases/case_DEMO.json
 如需给未安装 Python 的同学使用，可用 PyInstaller 打包并发布到 GitHub Releases：
 
 ```bat
-pip install pyinstaller
-pyinstaller --onefile --name psasp-data psasp_data.py
-pyinstaller --onefile --uac-admin --name psasp-menu --paths . --hidden-import slg_layout psasp_menu.py
+pip install pyinstaller python-docx
+pyinstaller --onefile --name psasp-data --hidden-import psasp_jobs --add-data "templates;templates" psasp_data.py
+pyinstaller --onefile --uac-admin --name psasp-menu --paths . ^
+  --hidden-import slg_layout --hidden-import psasp_jobs --hidden-import docx_to_json --hidden-import psasp_calc ^
+  --collect-submodules docx --collect-data docx ^
+  --exclude-module matplotlib --exclude-module PIL ^
+  --add-data "templates;templates" psasp_menu.py
 ```
+
+> `--exclude-module matplotlib` 是故意的：只影响“建模参考图”，不装 matplotlib 时菜单会提示跳过，其余功能不受影响，
+> 这样 exe 能从 20+ MB 压到 15 MB 左右。
+
+> `--add-data "templates;templates"` 不能省：菜单/命令行的「一键写入计算作业」在目标工程
+> 从未打开过静态安全分析时，靠这三个内置空表结构（`sa_case` / `sa_overlimit` / `sa_outcase`）补齐。
 
 ---
 

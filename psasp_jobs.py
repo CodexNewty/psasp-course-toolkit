@@ -249,9 +249,34 @@ def build_fault_rows(cols, reclen, st_case_no, fault_line, fault_pct, segs):
     return rows
 
 
+def resource_dir():
+    """内置模板目录：打包后在 _MEIPASS/templates，源码运行在脚本同级 templates。"""
+    bases = []
+    if getattr(sys, "_MEIPASS", None):
+        bases.append(Path(sys._MEIPASS))
+    bases.append(Path(__file__).resolve().parent)
+    for b in bases:
+        for cand in (b / "templates", b):
+            try:
+                if (cand / "sa_case.frm").exists():
+                    return cand
+            except OSError:
+                continue
+    return None
+
+
 def ensure_table_schema(db, tbl):
-    """PSASP 7.4 的 sa_* 表在首次打开静态安全分析时才建表；若缺失则从同级工程拷贝 .frm/.MYI 模板。"""
+    """PSASP 7.4 的 sa_* 表首次打开静态安全分析时才建表。
+    缺表时先补结构：优先内置模板，再退回同级工程拷贝。"""
     if (db / f"{tbl}.frm").exists():
+        return True
+    tpl = resource_dir()
+    if tpl and (tpl / f"{tbl}.frm").exists():
+        shutil.copy2(tpl / f"{tbl}.frm", db / f"{tbl}.frm")
+        if (tpl / f"{tbl}.MYI").exists():
+            shutil.copy2(tpl / f"{tbl}.MYI", db / f"{tbl}.MYI")
+        (db / f"{tbl}.MYD").write_bytes(b"")
+        print(f"[*] 已用内置模板补齐空表结构: {tbl}")
         return True
     prog_root = db.parent.parent  # .program
     if prog_root.is_dir():
@@ -268,35 +293,26 @@ def ensure_table_schema(db, tbl):
     return False
 
 
-def main():
-    ap = argparse.ArgumentParser(description="PSASP 7.4 一键写入 N-1/N-2、国标三相短路与暂态稳定故障作业")
-    ap.add_argument("--db", required=True, help="目标 PSASP 工程的 db 目录，如 D:\\...\\DEMO_Grid\\db")
-    ap.add_argument("--case", help="题目 JSON 文件路径（用于自动读取暂态故障序列）")
-    ap.add_argument("--lf-job", default="作业_1", help="基准大方式潮流作业名（默认 作业_1）")
-    ap.add_argument("--duration", type=float, help="暂态仿真总时长(s)，覆盖 JSON")
-    ap.add_argument("--fault-line", help="暂态故障线路名（如 L36_1），覆盖 JSON")
-    ap.add_argument("--fault-pct", type=int, help="故障位置 K%%（如 40），覆盖 JSON")
-    ap.add_argument("--faults", help="故障序列，如 '2.0-2.2:ABG,2.5-2.8:ABG,2.8-10.0:OPEN'")
-    ap.add_argument("--line-limit", type=int, default=80, help="N-1/N-2 线路与主变载流监视阈值%%（默认 80）")
-    ap.add_argument("--yes", action="store_true", help="确认正式写入（不加则仅预演）")
-    args = ap.parse_args()
-
-    db = Path(args.db)
+def run_jobs(db, case=None, lf_job="作业_1", duration=None, fault_line=None,
+             fault_pct=None, faults=None, line_limit=80, write=False,
+             backup_root=None, quiet=False, force=False):
+    """预演或写入作业表。返回 0 成功；2 参数/数据问题；3 PSASP 未关；4 服务未停；5 缺 myisamchk；6 索引失败。"""
+    db = Path(db)
     if not (db / "lf_case.MYD").exists():
-        sys.exit(f"[x] 找不到 {db / 'lf_case.MYD'}，请检查 --db 路径。")
+        print(f"[x] 找不到 {db / 'lf_case.MYD'}，请检查工程 db 路径。")
+        return 2
 
-    # 1. 查找大方式潮流作业号
     _, _, lf_rows = read_table(db, "lf_case")
     lf_no = None
     for r in lf_rows:
-        if r.get("Case_Name") == args.lf_job:
+        if r.get("Case_Name") == lf_job:
             lf_no = r["Case_No"]
             break
     if lf_no is None:
         avail = [r.get("Case_Name") for r in lf_rows if r.get("Case_Name")]
-        sys.exit(f"[x] 在 lf_case 中找不到潮流作业 '{args.lf_job}'，当前已有: {avail}")
+        print(f"[x] 在 lf_case 中找不到潮流作业 '{lf_job}'，当前已有: {avail}")
+        return 2
 
-    # 2. 自动从 cdb_acline 配对全部同塔双回线（用于 N2_Check）
     _, _, ac_rows = read_table(db, "cdb_acline")
     pairs = defaultdict(list)
     for r in ac_rows:
@@ -306,55 +322,61 @@ def main():
         pairs[key].append(r)
     n2_groups = [grp for grp in pairs.values() if len(grp) >= 2]
 
-    # 3. 解析暂态故障参数
-    duration, fault_line, fault_pct, segs = 10.0, "", 50, []
-    if args.case:
-        cfg = json.loads(Path(args.case).read_text(encoding="utf-8"))
-        duration, fault_line, fault_pct, segs = infer_faults_from_case(cfg)
-    if args.duration is not None:
-        duration = args.duration
-    if args.fault_line:
-        fault_line = args.fault_line
-    if args.fault_pct is not None:
-        fault_pct = args.fault_pct
-    if args.faults:
-        segs = parse_faults_cli(args.faults)
+    dur, fline, fpct, segs = 10.0, "", 50, []
+    if case:
+        try:
+            cfg = json.loads(Path(case).read_text(encoding="utf-8"))
+        except Exception as e:
+            print(f"[x] 读不了题目 JSON（{case}）：{e}")
+            return 2
+        dur, fline, fpct, segs = infer_faults_from_case(cfg)
+    if duration is not None:
+        dur = duration
+    if fault_line:
+        fline = fault_line
+    if fault_pct is not None:
+        fpct = fault_pct
+    if faults:
+        segs = parse_faults_cli(faults)
 
-    # 4. 打印预演计划
-    print(f"目标工程库 : {db}")
-    print(f"基准潮流   : {args.lf_job} (Case_No = {lf_no})")
-    print("\n将要写入以下 4 项计算作业配置：")
-    print(f"  [1] 静态安全 N1_Check : 全网 N-1（线路/主变监视阈值 {args.line_limit}%）")
-    print(f"  [2] 静态安全 N2_Check : 自动识别 {len(n2_groups)} 组同塔双回开断：")
-    for idx, grp in enumerate(n2_groups, 1):
-        names = " + ".join(x["ID_Name"] for x in grp)
-        print(f"        方案 {idx}: {names} ({grp[0]['I_Name']} <-> {grp[0]['J_Name']})")
-    print(f"  [3] 三相短路 作业1    : 基于方案 -> {args.lf_job}, ABC 全网母线, 国标 GB/T 15544 (C=1.1)")
-    if fault_line and segs:
-        print(f"  [4] 暂态稳定 作业_1   : 总时长 {duration}s, 步长 0.01s, 线路 {fault_line} ({fault_pct}%)")
-        for s_i, (t1, t2, k) in enumerate(segs, 1):
-            print(f"        故障段 {s_i}: {t1}s -> {t2}s  [{k}]")
-    else:
-        print("  [4] 暂态稳定          : （未提供故障线路/序列，跳过写入 st_case / st_fault）")
+    if not quiet:
+        print(f"目标工程库 : {db}")
+        print(f"基准潮流   : {lf_job} (Case_No = {lf_no})")
+        print("\n将要写入以下 4 项计算作业配置：")
+        print(f"  [1] 静态安全 N1_Check : 全网 N-1（线路/主变监视阈值 {line_limit}%）")
+        print(f"  [2] 静态安全 N2_Check : 自动识别 {len(n2_groups)} 组同塔双回开断：")
+        for idx, grp in enumerate(n2_groups, 1):
+            names = " + ".join(x["ID_Name"] for x in grp)
+            print(f"        方案 {idx}: {names} ({grp[0]['I_Name']} <-> {grp[0]['J_Name']})")
+        print(f"  [3] 三相短路 作业1    : 基于方案 -> {lf_job}, ABC 全网母线, 国标 GB/T 15544 (C=1.1)")
+        if fline and segs:
+            print(f"  [4] 暂态稳定 作业_1   : 总时长 {dur}s, 步长 0.01s, 线路 {fline} ({fpct}%)")
+            for s_i, (t1, t2, k) in enumerate(segs, 1):
+                print(f"        故障段 {s_i}: {t1}s -> {t2}s  [{k}]")
+        else:
+            print("  [4] 暂态稳定          : （未提供故障线路/序列，跳过写入 st_case / st_fault）")
 
-    if not args.yes:
-        print("\n这是预演（dry-run），未改动任何文件。确认无误后：先关 PSASP、停 mysql_psasp，再加 --yes 执行。")
-        return
+    if not write:
+        print("\n这是预演（dry-run），未改动任何文件。")
+        return 0
 
-    # 5. 安全闸门
-    if psasp_running():
-        sys.exit("[x] 检测到 PSASP.exe 正在运行！请先关闭 PSASP 再写入。")
-    if port_open(3308):
-        sys.exit("[x] 检测到 MySQL 服务(端口 3308)仍在运行！请先管理员执行 `net stop mysql_psasp`。")
+    if not force:
+        if psasp_running():
+            print("[x] 检测到 PSASP.exe 正在运行！请先关闭 PSASP 再写入。")
+            return 3
+        if port_open(3308):
+            print("[x] 检测到 MySQL 服务(端口 3308)仍在运行！请先 net stop mysql_psasp。")
+            return 4
     myisamchk = find_myisamchk()
     if not myisamchk:
-        sys.exit("[x] 找不到 myisamchk.exe（需重建 .MYI 索引），已放弃写入。")
+        print("[x] 找不到 myisamchk.exe（需重建 .MYI 索引），已放弃写入。")
+        return 5
 
-    # 6. 备份所有将要改动的表
     target_tables = ["sa_case", "sa_overlimit", "sa_outcase", "sc_case", "sc_calcon"]
-    if fault_line and segs:
+    if fline and segs:
         target_tables += ["st_case", "st_fault"]
-    bak_dir = Path(__file__).resolve().parent / "backups" / f"before_jobs_{time.strftime('%Y%m%d_%H%M%S')}"
+    root = Path(backup_root) if backup_root else Path(__file__).resolve().parent / "backups"
+    bak_dir = root / f"before_jobs_{time.strftime('%Y%m%d_%H%M%S')}"
     bak_dir.mkdir(parents=True, exist_ok=True)
     for t in target_tables:
         for ext in (".frm", ".MYD", ".MYI"):
@@ -363,14 +385,12 @@ def main():
                 shutil.copy2(src, bak_dir / src.name)
     print(f"\n[*] 已备份 {len(target_tables)} 张表到: {bak_dir}")
 
-    # 7. 构造并写入各表 .MYD
     now_d = time.strftime("%Y/%m/%d")
     now_t = time.strftime("%H:%M:%S")
     now_d8 = time.strftime("%Y%m%d")
     now_t6 = time.strftime("%H%M%S")
     written_tables = []
 
-    # 7.1~7.3 静态安全分析 (N-1 / N-2)
     sa_ready = all(ensure_table_schema(db, t) for t in ("sa_case", "sa_overlimit", "sa_outcase"))
     if sa_ready:
         rl, cols = parse_frm(db / "sa_case.frm")
@@ -392,8 +412,8 @@ def main():
         ov_rows = [
             pack_record(rl, cols, {
                 "Case_No": cno, "WatchBus": 1, "MaxBus": 20,
-                "WatchLine": 1, "LineLimit": args.line_limit, "MaxLine": 50,
-                "WatchTrans": 1, "TransLimit": args.line_limit, "MaxTrans": 20,
+                "WatchLine": 1, "LineLimit": line_limit, "MaxLine": 50,
+                "WatchTrans": 1, "TransLimit": line_limit, "MaxTrans": 20,
             }, hdr_hex="01f0")
             for cno in (1, 2)
         ]
@@ -414,9 +434,8 @@ def main():
         (db / "sa_outcase.MYD").write_bytes(b"".join(out_rows))
         written_tables += ["sa_case", "sa_overlimit", "sa_outcase"]
     else:
-        print("[!] 当前工程尚未初始化静态安全分析表(sa_case)，已跳过 N-1/N-2（先在 PSASP 里点开一次「静态安全分析」再重跑即可）。")
+        print("[!] 当前工程尚未初始化静态安全分析表(sa_case)，已跳过 N-1/N-2。")
 
-    # 7.4 sc_case & sc_calcon
     if all(ensure_table_schema(db, t) for t in ("sc_case", "sc_calcon")):
         rl, cols = parse_frm(db / "sc_case.frm")
         sc_row = pack_record(rl, cols, {
@@ -436,8 +455,7 @@ def main():
         (db / "sc_calcon.MYD").write_bytes(scc_row)
         written_tables += ["sc_case", "sc_calcon"]
 
-    # 7.5 st_case & st_fault
-    if fault_line and segs and all(ensure_table_schema(db, t) for t in ("st_case", "st_fault")):
+    if fline and segs and all(ensure_table_schema(db, t) for t in ("st_case", "st_fault")):
         rl, cols, existing_st = read_table(db, "st_case")
         tmpl_raw = existing_st[0]["__raw__"] if existing_st else None
         st_rows = []
@@ -445,7 +463,7 @@ def main():
             st_rows.append(tmpl_raw)
         st_rows.append(pack_record(rl, cols, {
             "ID": 2, "Case_Name": "作业_1", "Case_No": 1, "Case_LF": lf_no,
-            "T_Total": duration, "DT_Step": 0.01, "Ctrl_Fault": 1,
+            "T_Total": dur, "DT_Step": 0.01, "Ctrl_Fault": 1,
             "Calculate": -1.0, "CAL_DATE": now_d, "CAL_TIME": now_t,
             "Nfault": len(segs), "RTRatio": 100, "MNetwork": 1,
             "MctrlNodeNo": -1, "MCommNet": 1, "Eps": 0.0005,
@@ -454,19 +472,38 @@ def main():
         (db / "st_case.MYD").write_bytes(b"".join(st_rows))
 
         rl, cols = parse_frm(db / "st_fault.frm")
-        sf_rows = build_fault_rows(cols, rl, 1, fault_line, fault_pct, segs)
+        sf_rows = build_fault_rows(cols, rl, 1, fline, fpct, segs)
         (db / "st_fault.MYD").write_bytes(b"".join(sf_rows))
         written_tables += ["st_case", "st_fault"]
 
-    # 8. 用官方 myisamchk -rq 重建所有写入表的 .MYI 索引
     print("[*] 正在用 myisamchk -rq 重建 MyISAM 索引 ...")
     for t in written_tables:
-        r = subprocess.run([str(myisamchk), "-rq", str(db / f"{t}.MYI")], capture_output=True, text=True)
+        r = subprocess.run([str(myisamchk), "-rq", str(db / f"{t}.MYI")],
+                           capture_output=True, text=True)
         if r.returncode != 0:
-            sys.exit(f"[x] {t} 索引重建失败:\n{r.stderr}\n请从 {bak_dir} 恢复。")
+            print(f"[x] {t} 索引重建失败:\n{r.stderr}\n请从 {bak_dir} 恢复。")
+            return 6
     print(f"[√] 全部 {len(written_tables)} 张作业表写入并重建索引完成！")
-    print("\n下一步：执行 `net start mysql_psasp`，打开 PSASP 直接点“计算”即可！")
+    print("下一步：net start mysql_psasp，打开 PSASP 直接点“计算”。")
+    return 0
+
+
+def main():
+    ap = argparse.ArgumentParser(description="PSASP 7.4 一键写入 N-1/N-2、国标三相短路与暂态稳定故障作业")
+    ap.add_argument("--db", required=True, help="目标 PSASP 工程的 db 目录")
+    ap.add_argument("--case", help="题目 JSON 文件路径（用于自动读取暂态故障序列）")
+    ap.add_argument("--lf-job", default="作业_1", help="基准大方式潮流作业名（默认 作业_1）")
+    ap.add_argument("--duration", type=float, help="暂态仿真总时长(s)，覆盖 JSON")
+    ap.add_argument("--fault-line", help="暂态故障线路名（如 L36_1），覆盖 JSON")
+    ap.add_argument("--fault-pct", type=int, help="故障位置 K%%（如 40），覆盖 JSON")
+    ap.add_argument("--faults", help="故障序列，如 '2.0-2.2:ABG,2.5-2.8:ABG,2.8-10.0:OPEN'")
+    ap.add_argument("--line-limit", type=int, default=80, help="N-1/N-2 监视阈值%%（默认 80）")
+    ap.add_argument("--yes", action="store_true", help="确认正式写入（不加则仅预演）")
+    args = ap.parse_args()
+    return run_jobs(args.db, case=args.case, lf_job=args.lf_job, duration=args.duration,
+                    fault_line=args.fault_line, fault_pct=args.fault_pct, faults=args.faults,
+                    line_limit=args.line_limit, write=args.yes)
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

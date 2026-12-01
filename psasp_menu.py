@@ -24,7 +24,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import psasp_data as core  # noqa: E402
 
-VERSION = "1.0.0"
+VERSION = "1.1.1"
 
 # 单线图排版模块：优先 exe 同级（打包后已内嵌，源码运行时才需要），可用 PSASP_LAYOUT_DIR 指定
 for _cand in (core.app_dir(),
@@ -38,6 +38,21 @@ try:
     import slg_layout as slg_lay  # noqa: E402
 except Exception:
     slg_lay = None
+
+try:
+    import psasp_jobs as jobs_mod  # noqa: E402
+except Exception:
+    jobs_mod = None
+
+try:
+    import docx_to_json as d2j  # noqa: E402
+except Exception:
+    d2j = None
+
+try:
+    import psasp_calc as calc_mod  # noqa: E402
+except Exception:
+    calc_mod = None
 
 
 # --------------------------------------------------------------------------
@@ -62,7 +77,7 @@ def list_json_files():
     """递归扫描（包含 cases 之类的子目录）。"""
     if not JSON_DIR.is_dir():
         return []
-    skip = {"名字映射.json", "名字清单.json"}
+    skip = {"名字映射.json", "名字清单.json", "菜单状态.json"}
     files = [f for f in JSON_DIR.rglob("*.json")
              if f.is_file() and f.name not in skip]
     files.sort(key=lambda f: f.stat().st_mtime, reverse=True)
@@ -211,10 +226,18 @@ def ask_manual_project():
     print()
     print("  输入工程的数据目录（里面要有 cdb_*.MYD），例如：")
     print('      E:\\课程设计\\A1\\db')
+    print("  （管理员窗口拖不进文件夹：把路径粘进来，或先在资源管理器 Ctrl+C 复制该文件夹再按 v）")
     try:
-        raw = input("  目录：").strip().strip('"')
+        raw = input("  目录（v=用剪贴板里的文件夹）：").strip().strip('"').strip("'")
     except (EOFError, KeyboardInterrupt):
         return None
+    if raw.lower() in ("v", "clip", "粘贴", "剪贴板"):
+        dirs = [x for x in clipboard_files() if Path(x).is_dir()]
+        if not dirs:
+            print("  [!] 剪贴板里没有文件夹。先选中工程文件夹按 Ctrl+C，再回来按 v。")
+            return None
+        raw = dirs[0]
+        print("  用剪贴板里的：%s" % raw)
     if not raw:
         return None
     p = Path(raw)
@@ -288,14 +311,20 @@ def choose_table(db):
     print("  6) 智能重命名（自动检测交流线 / 变压器）")
     print("  7) 导入 JSON 改数值（从 psasp_auto 目录选文件）")
     print("  8) 整理单线图标签位置（压图标 / 字叠字）")
-    print("  9) 重新选工程")
+    print("  9) 一键写入计算作业（N-1 / N-2 / 国标短路 / 暂态故障）")
+    print(" 10) 重新选工程")
+    print(" 11) 从题目 Word 一键算参（粘贴路径 / 把 Word 拖到 exe 图标上）")
     print("  0) 退出")
     print()
-    sel = ask_num("请选择 [0-9]：", [0, 1, 2, 3, 4, 5, 6, 7, 8, 9], "输入 1 = 母线")
+    sel = ask_num("请选择 [0-11]：", list(range(0, 12)),
+                  "输入 1 = 母线，9 = 写作业，11 = Word 算参")
     if sel == "0":
         return None, None
-    if sel == "9":
+    if sel == "10":
         return "back", None
+    if sel == "11":
+        docx_flow(db)
+        return "again", None
     if sel == "6":
         smart_rename(db)
         return "again", None
@@ -304,6 +333,9 @@ def choose_table(db):
         return "again", None
     if sel == "8":
         layout_flow(db)
+        return "again", None
+    if sel == "9":
+        jobs_flow(db)
         return "again", None
     name = ORDER[int(sel) - 1]
     if not (db / (core.TABLES[name]["file"] + ".MYD")).exists():
@@ -1214,6 +1246,453 @@ def layout_flow(db):
     pause()
 
 
+def _list_cases():
+    """找 cases/*.json：程序目录优先，其次当前工作目录。"""
+    out = []
+    for base in (core.app_dir(), Path.cwd()):
+        d = base / "cases"
+        if not d.is_dir():
+            continue
+        for f in sorted(d.rglob("*.json")):
+            if f not in out:
+                out.append(f)
+    return out
+
+
+def jobs_flow(db):
+    """一键写入 N-1 / N-2 / 国标三相短路 / 暂态稳定故障作业。"""
+    cls()
+    print("【一键写入计算作业】")
+    print()
+    if jobs_mod is None:
+        print("  [x] 找不到 psasp_jobs 模块，这个功能不可用。")
+        pause()
+        return
+    print("  目标工程：%s" % db)
+    print("  将写入：静态安全 N-1 / N-2、三相短路（国标 GB/T 15544, C=1.1）、暂态稳定故障序列")
+    print("  和改数据一样：需要关闭 PSASP、停 MySQL 服务。")
+    print()
+    cases = _list_cases()
+    shown = cases[:8]
+    for i, f in enumerate(shown, 1):
+        print("  %d) %s" % (i, f.name))
+    print("  8) 手动输入故障参数（线路 / K% / 时长 / 故障段）")
+    print("  0) 返回")
+    opts = [0, 8] + list(range(1, len(shown) + 1))
+    sel = ask_num("\n请选择：", opts, "输入 1 = 第一个题目 JSON，8 = 手输参数")
+    if sel == "0":
+        return
+
+    kw = dict(case=None, fault_line=None, fault_pct=None, duration=None, faults=None)
+    if sel == "8":
+        print("\n  直接回车 = 用默认值（不提供故障线路则只写 N-1/N-2 和短路）。")
+        line = input("  故障线路名（如 L36_1）：").strip()
+        pct = input("  故障位置 K%（默认 50）：").strip()
+        dur = input("  仿真总时长 s（默认 10）：").strip()
+        flt = input("  故障段（如 2.0-2.2:ABG,2.8-10.0:OPEN，可空）：").strip()
+        kw.update(fault_line=line or None,
+                  fault_pct=int(pct) if pct.isdigit() else None,
+                  duration=float(dur) if dur.replace(".", "", 1).isdigit() else None,
+                  faults=flt or None)
+    else:
+        kw["case"] = str(shown[int(sel) - 1])
+        print("\n  题目文件：%s" % kw["case"])
+
+    try:
+        rc = jobs_mod.run_jobs(db, write=False, **kw)
+    except Exception as e:
+        print("\n  [x] 预演失败：%s" % e)
+        pause()
+        return
+    if rc:
+        print("\n  [x] 预演中断（返回码 %d），请按上面的提示处理。" % rc)
+        pause()
+        return
+
+    if not ask_yes("\n  按上面的清单写入这些作业", default=True):
+        print("  已取消。")
+        pause()
+        return
+    if core.psasp_running():
+        print("\n  [x] PSASP 还开着，请先关闭软件再写入。")
+        pause()
+        return
+
+    stop = False
+    if core.db_port_open() is True:
+        if not is_admin():
+            print("\n  [!] 当前不是管理员身份，停不了服务。")
+            if ask_yes("  以管理员身份重新启动本程序"):
+                if relaunch_as_admin():
+                    sys.exit(0)
+            pause()
+            return
+        if not ask_service():
+            pause()
+            return
+        stop = True
+
+    print()
+    rc = jobs_mod.run_jobs(db, write=True, quiet=True, **kw)
+    if rc:
+        print("\n  [x] 写入失败（返回码 %d），请按上面的提示处理。" % rc)
+        pause()
+        return
+    print("\n  [√] 作业写入完成。")
+    if stop or core.db_port_open() is not True:
+        print("  [*] 正在启动数据库服务 ...")
+        if core.service_start():
+            print("  [√] 服务已启动，可以直接打开 PSASP。")
+        else:
+            print("  [!] 服务没起来，请手动执行：net start %s" % core.CFG["service"])
+    pause()
+
+
+# --------------------------------------------------------------------------
+# 文件路径输入（管理员窗口不支持拖放，这里给几条能走通的路）
+# --------------------------------------------------------------------------
+_STATE_FILE = JSON_DIR / "菜单状态.json"
+_SKIP_DIRS = {"$recycle.bin", "system volume information", ".git", "node_modules",
+              "__pycache__", "build", "dist", "backups", "templates", ".idea", ".vscode"}
+
+
+def _state_load():
+    try:
+        d = json.loads(_STATE_FILE.read_text(encoding="utf-8"))
+        return d if isinstance(d, dict) else {}
+    except Exception:
+        return {}
+
+
+def _state_save(**kw):
+    d = _state_load()
+    d.update(kw)
+    try:
+        _STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
+        _STATE_FILE.write_text(json.dumps(d, ensure_ascii=False, indent=2), encoding="utf-8")
+    except OSError:
+        pass
+
+
+def clipboard_files():
+    """读剪贴板里的文件路径：资源管理器 Ctrl+C，或右键「复制文件地址」。
+
+    管理员窗口拖不进文件（UIPI 隔离），但剪贴板是共享的，所以这条路永远走得通。
+    """
+    if os.name != "nt":
+        return []
+    try:
+        import ctypes
+        from ctypes import wintypes
+        u32, sh32, k32 = ctypes.windll.user32, ctypes.windll.shell32, ctypes.windll.kernel32
+        u32.GetClipboardData.restype = wintypes.HANDLE
+        u32.GetClipboardData.argtypes = [wintypes.UINT]
+        sh32.DragQueryFileW.restype = wintypes.UINT
+        sh32.DragQueryFileW.argtypes = [wintypes.HANDLE, wintypes.UINT, wintypes.LPWSTR, wintypes.UINT]
+        k32.GlobalLock.restype = ctypes.c_void_p
+        k32.GlobalLock.argtypes = [wintypes.HANDLE]
+        k32.GlobalUnlock.argtypes = [wintypes.HANDLE]
+        if not u32.OpenClipboard(None):
+            return []
+        try:
+            out = []
+            h = u32.GetClipboardData(15)          # CF_HDROP：复制的文件
+            if h:
+                buf = ctypes.create_unicode_buffer(32768)
+                for i in range(sh32.DragQueryFileW(h, 0xFFFFFFFF, None, 0)):
+                    if sh32.DragQueryFileW(h, i, buf, 32768):
+                        out.append(buf.value)
+            if not out:
+                h = u32.GetClipboardData(13)      # CF_UNICODETEXT：复制文件地址
+                if h:
+                    ptr = k32.GlobalLock(h)
+                    if ptr:
+                        try:
+                            text = ctypes.wstring_at(ptr)
+                        finally:
+                            k32.GlobalUnlock(h)
+                        for line in text.splitlines():
+                            s = line.strip().strip('"').strip("'")
+                            if s and Path(s).exists():
+                                out.append(s)
+            return out
+        finally:
+            u32.CloseClipboard()
+    except Exception:
+        return []
+
+
+def _disp_w(s):
+    return sum(2 if ord(c) > 127 else 1 for c in s)
+
+
+def _fit(s, width):
+    """按显示宽度截断（中文占 2 格）。"""
+    if _disp_w(s) <= width:
+        return s + " " * (width - _disp_w(s))
+    cut, w = "", 0
+    for ch in s:
+        cw = 2 if ord(ch) > 127 else 1
+        if w + cw > width - 1:
+            break
+        cut += ch
+        w += cw
+    return cut + "…" + " " * max(0, width - w - 1)
+
+
+def scan_files(dirs, exts=(".docx",), limit=15):
+    """dirs = [(目录, 搜索深度)]；返回 [(Path, mtime)]，按修改时间倒序。"""
+    seen, found = set(), []
+    exts = tuple(e.lower() for e in exts)
+    for base, depth in dirs:
+        try:
+            base = Path(base)
+            if not base.is_dir():
+                continue
+            base = base.resolve()
+        except OSError:
+            continue
+        root_len = len(base.parts)
+        for root, subs, files in os.walk(str(base)):
+            if len(Path(root).parts) - root_len >= depth:
+                subs[:] = []
+            subs[:] = [s for s in subs
+                       if not s.startswith(".") and s.lower() not in _SKIP_DIRS]
+            for fn in files:
+                low = fn.lower()
+                if low.startswith("~$") or not low.endswith(exts):
+                    continue
+                p = Path(root) / fn
+                key = str(p).lower()
+                if key in seen:
+                    continue
+                seen.add(key)
+                try:
+                    found.append((p, p.stat().st_mtime))
+                except OSError:
+                    pass
+    found.sort(key=lambda x: -x[1])
+    return found[:limit]
+
+
+def choose_from_files(files, what="文件"):
+    print("\n  找到 %d 个 %s：" % (len(files), what))
+    for i, (p, mt) in enumerate(files, 1):
+        print("   %2d) %s %s  %s" % (i, _fit(p.name, 38),
+                                    time.strftime("%m-%d %H:%M", time.localtime(mt)),
+                                    p.parent))
+    print("    0) 都不对，我重新输路径")
+    print()
+    sel = ask_num("  选哪个 [0-%d]：" % len(files), list(range(0, len(files) + 1)),
+                  "输入 1 或 2，0 返回")
+    if sel == "0":
+        return None
+    return files[int(sel) - 1][0]
+
+
+def _candidate_dirs(db=None, last=None):
+    home = Path(os.path.expanduser("~"))
+    cands = []
+    if last:
+        cands.append((Path(last), 2))
+    if db:
+        cands.append((Path(db).parent, 2))
+    cands += [(Path.cwd(), 2), (core.app_dir(), 2), (JSON_DIR / "cases", 1)]
+    for n in ("Desktop", "Downloads", "Documents"):
+        cands.append((home / n, 1))
+    for n in ("Desktop", "Documents", "下载", "桌面"):
+        cands.append((home / "OneDrive" / n, 2))
+    uniq, seen = [], set()
+    for d, dep in cands:
+        try:
+            if not Path(d).is_dir():
+                continue
+            k = str(Path(d).resolve()).lower()
+        except OSError:
+            continue
+        if k in seen:
+            continue
+        seen.add(k)
+        uniq.append((Path(d), dep))
+    return uniq
+
+
+def ask_docx_path(db=None):
+    """拿一个 .docx 路径：回车自动找 / 粘贴 / v 读剪贴板 / 输目录再挑。返回 Path 或 None。"""
+    last = _state_load().get("last_docx_dir")
+    print("  管理员窗口拖不进文件（Windows 的权限隔离，不是程序坏了），用下面任一种：")
+    print("    ① 资源管理器里选中 Word → Ctrl+C → 回到这里按 v（或直接 Ctrl+V 粘贴路径）")
+    print("    ② 什么都不输，直接回车 → 自动在 工程目录 / 桌面 / 下载 / 文档 里找")
+    print("    ③ 把 .docx 直接拖到 psasp-menu.exe 的图标上（这个能用）")
+    print()
+    while True:
+        try:
+            raw = input("  路径（回车=自动找，v=用剪贴板，q=取消）：").strip()
+        except (EOFError, KeyboardInterrupt):
+            return None
+        low = raw.strip().strip('"').strip("'")
+        if low.lower() in ("q", "quit", "exit", "取消"):
+            return None
+        if low.lower() in ("v", "clip", "clipboard", "粘贴", "剪贴板"):
+            hits = [x for x in clipboard_files() if Path(x).suffix.lower() in (".docx", ".doc")]
+            if not hits:
+                others = clipboard_files()
+                if others:
+                    print("  [!] 剪贴板里没有 .docx，只有：%s"
+                          % "、".join(Path(x).name for x in others[:3]))
+                else:
+                    print("  [!] 剪贴板是空的。先在资源管理器里选中 Word 文件按 Ctrl+C，再回来按 v。")
+                continue
+            p = Path(hits[0])
+            print("  用剪贴板里的：%s" % p)
+            _state_save(last_docx_dir=str(p.parent))
+            return p
+        if not raw:
+            found = scan_files(_candidate_dirs(db, last), (".docx",))
+            if not found:
+                print("  [!] 这些位置都没找到 .docx：")
+                for d, _ in _candidate_dirs(db, last)[:6]:
+                    print("      %s" % d)
+                print("      直接把完整路径粘进来，或把文件拖到 psasp-menu.exe 上。")
+                continue
+            if len(found) == 1:
+                print("  只找到 1 个：%s" % found[0][0])
+                p = found[0][0]
+            else:
+                p = choose_from_files(found, "Word 文档")
+                if not p:
+                    continue
+            _state_save(last_docx_dir=str(p.parent))
+            return p
+        p = Path(os.path.expandvars(low)).expanduser()
+        if p.is_dir():
+            found = scan_files([(p, 3)], (".docx",))
+            if not found:
+                print("  [!] 这个目录（含 3 层子目录）里没有 .docx：%s" % p)
+                continue
+            p = choose_from_files(found, "Word 文档") if len(found) > 1 else found[0][0]
+            if not p:
+                continue
+            _state_save(last_docx_dir=str(p.parent))
+            return p
+        if not p.exists():
+            alt = [Path(last) / low] if last else []
+            alt += [Path.cwd() / low, core.app_dir() / low]
+            hit = next((a for a in alt if a.is_file()), None)
+            if hit:
+                p = hit
+            else:
+                print("  [x] 找不到：%s" % p)
+                print("      小技巧：资源管理器的地址栏可以直接复制完整路径。")
+                continue
+        if p.suffix.lower() != ".docx":
+            print("  [!] 不是 .docx：%s" % p.name)
+            if not ask_yes("  仍然尝试解析", default=False):
+                continue
+        _state_save(last_docx_dir=str(p.parent))
+        return p
+
+
+def docx_flow(db=None, initial=None):
+    """从题目 Word 提取参数 → 手补线路长度 → 算参 → 生成 case json 与改值 JSON。"""
+    cls()
+    print("【从题目 Word 一键算参】")
+    print()
+    if d2j is None or calc_mod is None:
+        print("  [x] 缺少 docx_to_json / psasp_calc 模块，这个功能不可用。")
+        pause()
+        return
+    if initial is not None:
+        p = Path(initial)
+        print("  题目文件：%s" % p)
+    else:
+        p = ask_docx_path(db)
+        if not p:
+            print("  已取消。")
+            return
+    if not p.is_file():
+        print("  [x] 文件不存在：%s" % p)
+        pause()
+        return
+
+    print("\n  正在解析 %s ..." % p.name)
+    try:
+        cfg, fault_bus, fault_pct = d2j.parse_docx(p)
+    except Exception as e:
+        print("  [x] 解析失败：%s" % e)
+        pause()
+        return
+    units = cfg.get("generators", {}).get("units", [])
+    loads = cfg.get("loads", {}).get("items", [])
+    print("  题号 %s：机组 %d 台，负荷 %d 个" % (cfg.get("case_id"), len(units), len(loads)))
+    if not units or not loads:
+        print("  [!] 没识别到机组/负荷，题目格式可能不匹配（仍可继续，但请核对生成的 JSON）")
+
+    try:
+        img = d2j.extract_first_image(p)
+        if img:
+            os.startfile(str(img))
+            print("  已弹出拓扑图：%s" % img)
+        else:
+            print("  [!] 文档里没找到图片，请自行对照")
+    except Exception as e:
+        print("  [!] 没能弹出拓扑图：%s" % e)
+
+    try:
+        cors = d2j.prompt_corridors(fault_bus, fault_pct)
+    except (EOFError, KeyboardInterrupt):
+        print("\n  已取消。")
+        pause()
+        return
+    if not cors:
+        print("  [!] 没有输入线路，已取消。")
+        pause()
+        return
+    cfg["corridors"] = cors
+
+    cases_dir = core.app_dir() / "cases"
+    try:
+        cases_dir.mkdir(parents=True, exist_ok=True)
+        cfg_path = cases_dir / ("case_%s.json" % (cfg.get("case_id") or "CUSTOM"))
+        cfg_path.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
+    except OSError as e:
+        print("  [x] 写不了题目配置：%s" % e)
+        pause()
+        return
+    print("\n  [√] 题目配置已保存：%s" % cfg_path)
+
+    out_dir = core.app_dir() / "output" / (cfg.get("case_id") or "CUSTOM")
+    try:
+        out_dir.mkdir(parents=True, exist_ok=True)
+        print("  正在计算标幺值并导出 ...")
+        res = calc_mod.compute_all(cfg)
+        calc_mod.export_csvs(res, out_dir)
+        big, small = calc_mod.export_menu_jsons(cfg, res, out_dir)
+        md = calc_mod.write_markdown_report(cfg, res, out_dir)
+    except Exception as e:
+        print("  [x] 计算失败：%s" % e)
+        pause()
+        return
+    try:
+        calc_mod.write_batch_scripts(out_dir, "psasp-data.exe")
+    except Exception:
+        pass
+    png = None
+    try:
+        png = calc_mod.draw_blueprint(cfg, res, out_dir)
+    except Exception as e:
+        print("  [i] 跳过建模参考图（未装 matplotlib 或绘制失败）：%s" % e)
+
+    print("\n  [√] 算参完成，输出目录：%s" % out_dir)
+    print("      大方式改值：%s" % Path(big).name)
+    print("      小方式改值：%s" % Path(small).name)
+    print("      参数总表  ：%s" % Path(md).name)
+    if png:
+        print("      建模蓝图  ：%s" % Path(png).name)
+    print("\n  下一步：回到菜单用 7) 导入 JSON 改数值，选大/小方式改值文件。")
+    pause()
+
+
 # --------------------------------------------------------------------------
 # 元件菜单
 # --------------------------------------------------------------------------
@@ -1276,6 +1755,17 @@ def main():
 
     print("PSASP 课程设计工具包 · 菜单版 v%s" % VERSION)
     print("（PSASP 7.4x / Windows x64 / 修改数据需关闭软件）")
+
+    # 把 .docx 拖到 exe 图标上时，Explorer 会把路径当参数传进来，这里直接算参
+    pre = None
+    for a in sys.argv[1:]:
+        s = str(a).strip().strip('"')
+        if s.lower().endswith((".docx", ".doc")) and Path(s).is_file():
+            pre = s
+            break
+    if pre:
+        sys.argv = [sys.argv[0]]
+        docx_flow(None, initial=pre)
 
     while True:
         db = choose_project()

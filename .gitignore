@@ -9,6 +9,7 @@ venv/
 # PyInstaller build artifacts (publish binaries via GitHub Releases instead)
 build/
 dist/
+release/
 *.spec
 *.exe
 
@@ -18,6 +19,7 @@ menu_error.log
 psasp_config.json
 名字清单.json
 名字映射.json
+菜单状态.json
 
 # Keep only the fictional DEMO case & output in Git
 cases/*.json
