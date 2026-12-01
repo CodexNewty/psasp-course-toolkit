@@ -220,6 +220,36 @@ class TestDocxToJson(unittest.TestCase):
             self.assertEqual(px(1, 1), (255, 255, 255))
 
 
+class TestAclineNormalize(unittest.TestCase):
+    @staticmethod
+    def _rec(name, i, j, idno, rid=None):
+        return {"ID_Name": name, "I_Name": i, "J_Name": j, "ID_No": idno,
+                "ID": rid if rid is not None else abs(hash(name)) % 10000}
+
+    def test_bus_num_strict_rejects_copies(self):
+        self.assertEqual(psasp_data._bus_num_strict("Bus12"), 12)
+        self.assertIsNone(psasp_data._bus_num_strict("Bus1*1"))
+        self.assertIsNone(psasp_data._bus_num_strict("母线3"))
+
+    def test_plan_normalize_sorts_by_number_not_string(self):
+        # 字符串序 Bus10 < Bus2，按母线号则 10 > 2，必须判为反向
+        recs = [self._rec("AC_9", "Bus10", "Bus2", 0),
+                self._rec("AC_8", "Bus2", "Bus10", 1)]
+        plan, _ = psasp_data.plan_acline_names(recs, normalize=True)
+        self.assertEqual([p["new"] for p in plan], ["L210_1", "L210_2"])
+        self.assertEqual([p["new_idno"] for p in plan], [0, 1])
+        self.assertEqual([p["rev"] for p in plan], [True, False])
+
+    def test_plan_normalize_keeps_idno_order_and_fixes_collision(self):
+        # 同通道两回都是 ID_No=0：按名字排序后编 0/1
+        recs = [self._rec("AC_20", "Bus5", "Bus4", 0),
+                self._rec("AC_19", "Bus4", "Bus5", 0)]
+        plan, _ = psasp_data.plan_acline_names(recs, normalize=True)
+        self.assertEqual([p["new"] for p in plan], ["L45_1", "L45_2"])
+        self.assertEqual([p["new_idno"] for p in plan], [0, 1])
+        self.assertEqual([p["rev"] for p in plan], [False, True])
+
+
 class TestPsaspDataSafety(unittest.TestCase):
     def test_all_5_tables_rec_len(self):
         expected = {"acline": 1285, "load": 757, "generat": 821, "t2w": 1067, "bus": 445}

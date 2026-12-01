@@ -742,6 +742,17 @@ def autoname_flow(db, t, idx=None, total=None):
         sb = input("  平衡机（Slack）在哪条母线？直接回车 = 按节点类型自动判断（例：Bus1）：").strip()
         if sb:
             args.slack_bus = sb
+    if t.name == "acline":
+        ok, bad = core.bus_names_ready(db)
+        if not ok:
+            print("  [x] 母线名还没统一成 Bus1..BusN：%s%s"
+                  % ("、".join(bad[:6]), " 等" if len(bad) > 6 else ""))
+            print("      请先做「母线重命名」（本菜单 5 或 3.4），再回来改名：")
+            print("      母线名带 * 时无法判断编号，硬猜会把 L 名字算错。")
+            pause()
+            return
+        args.normalize_direction = ask_yes(
+            "  顺带统一方向为 I小→J大，并规范回路号 ID_No（_1=0 / _2=1）", default=True)
     try:
         core.cmd_autoname(args, t)
     except SystemExit:
@@ -800,6 +811,17 @@ def smart_rename(db):
     cls()
     print("【智能重命名 · 自动检测】")
     print()
+    # 母线先读：交流线/主变的名字规则都依赖 Bus1..BusN
+    buses, bus_total, bus_copies = [], 0, []
+    if (db / (core.TABLES["bus"]["file"] + ".MYD")).exists():
+        try:
+            buses, _ = core.Table("bus").read(db)
+            bus_total = len(buses)
+            bus_copies = [r["Bus_Name"] for r in buses if "*" in r["Bus_Name"]]
+        except SystemExit:
+            pass
+    bus_ready = all(core._bus_num_strict(r["Bus_Name"]) for r in buses) if buses else True
+
     info = {}
     for name in ("acline", "t2w", "generat", "load"):
         if not (db / (core.TABLES[name]["file"] + ".MYD")).exists():
@@ -809,27 +831,20 @@ def smart_rename(db):
         except SystemExit:
             continue
         if name == "acline":
-            plan, _ = core.plan_acline_names(recs)
+            plan, _ = (core.plan_acline_names(recs, normalize=True) if bus_ready else ([], []))
         elif name == "t2w":
-            buses, _ = core.Table("bus").read(db)
             kv = {r["Bus_Name"]: r["Base_kV"] for r in buses}
             plan, _ = core.plan_t2w_names(recs, kv)
         elif name == "generat":
             plan, _ = core.plan_generat_names(recs)      # 与 autoname 同一套规则
         else:
             plan, _ = core.plan_unit_names(recs, "LD")
-        need = [p for p in plan if p["old"] != p["new"]]
+        if name == "acline" and bus_ready:
+            need = [p for p in plan if p["old"] != p["new"] or p.get("rev")
+                    or p["rec"]["ID_No"] != p["new_idno"]]
+        else:
+            need = [p for p in plan if p["old"] != p["new"]]
         info[name] = (len(recs), len(need), need)
-
-    # 母线：只有"复制体"（名字带 *）才有确定的编号规则
-    bus_total, bus_copies = 0, []
-    if (db / (core.TABLES["bus"]["file"] + ".MYD")).exists():
-        try:
-            buses, _ = core.Table("bus").read(db)
-            bus_total = len(buses)
-            bus_copies = [r["Bus_Name"] for r in buses if "*" in r["Bus_Name"]]
-        except SystemExit:
-            pass
 
     if not info and not bus_total:
         print("  这个工程没有可重命名的元件。")
@@ -837,12 +852,23 @@ def smart_rename(db):
         return
     for name, (total, need, lst) in info.items():
         sample = "、".join(p["old"] for p in lst[:4]) or "无"
-        print("  %-10s 共 %2d 条，%2d 条名字不规范（如 %s）"
-              % (core.TABLES[name]["cn"], total, need, sample))
+        if name == "acline" and not bus_ready:
+            print("  %-10s 共 %2d 条，母线未统一，暂不检查（先做第 5 项）"
+                  % (core.TABLES[name]["cn"], total))
+            continue
+        what = "条名字/方向/回路号待规范" if name == "acline" else "条名字不规范"
+        print("  %-10s 共 %2d 条，%2d %s（如 %s）"
+              % (core.TABLES[name]["cn"], total, need, what, sample))
     print("  %-10s 共 %2d 条，%2d 条是复制体（名字带 *，如 %s）"
           % ("母线", bus_total, len(bus_copies),
              "、".join(bus_copies[:4]) if bus_copies else "无"))
     print()
+    if not bus_ready:
+        print("  [!] 母线名里还有 %d 条带 *：%s%s"
+              % (len(bus_copies), "、".join(bus_copies[:4]),
+                 " 等" if len(bus_copies) > 4 else ""))
+        print("      交流线/主变的编号都按母线名算，请先做 5) 统一成 Bus1..BusN。")
+        print()
 
     has_work = any(v[1] for v in info.values()) or bus_copies
     if not has_work:
@@ -871,7 +897,8 @@ def smart_rename(db):
         return
     names = {"1": ["acline"], "2": ["t2w"], "3": ["generat"], "4": ["load"],
              "9": ["acline", "t2w", "generat", "load"]}[sel]
-    todo = [n for n in names if n in info and info[n][1] > 0]
+    todo = [n for n in names
+            if (n in info and info[n][1] > 0) or (n == "acline" and not bus_ready)]
     if not todo:
         print("\n  这几类名字都已经规范，没有需要改的。")
         pause()

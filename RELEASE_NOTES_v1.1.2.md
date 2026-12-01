@@ -34,9 +34,20 @@
 - **线路输入提示澄清**：明确“每条双回通道只输一次，程序自动生成 `_1/_2`”；0 条时可直接输入 `q` 放弃，不再和“直接回车结束”自相矛盾。
 - **回归测试**：13 → 18 项（新增抽头解析、故障两站解析、非 G 通道 `fault_mark`、纯 Python PNG 白底合成，A2/B1/A1 三份题目 `--lines` 实测通过）。
 
+### 4. 交流线统一方向 + 规范回路号
+- 交流线智能重命名新增 `[Y/n]` 询问（**默认 y**）：改名 `L<小><大>_1/_2` 的同时，
+  交换反向线的 `I_Name`/`J_Name` 与 `I_Break`/`J_Break`，并按 `_1=0 / _2=1` 规范 `ID_No`。
+- 必要性：唯一索引是 `(I_Name, J_Name, ID_No)`。同通道两条反向线（如 AC_19/AC_20，ID_No 都是 0）
+  只换方向不重编号，`myisamchk` 会直接 `Duplicate key` 中止；规范后 `-c` 校验通过。
+- **前提**：母线名已统一为 `Bus1..BusN`。检测到 `Bus1*1` 这类带 `*` 的名字直接拒绝并提示先做母线重命名，不猜编号。
+- 排序按母线**编号**（Bus2 < Bus10，不受字符串序影响）；组内保留现有 `ID_No` 顺序，`_1` 不会与 `_2` 对调。
+- 命令行等价写法：`psasp-data.exe acline autoname --normalize-direction [--yes]`。
+- 实测：A2 副本（母线改为 Bus1..Bus9 后）6 条线 → `L12_1/2`、`L24_1/2`、`L45_1/2`，
+  5 条翻转、1 条重编号，唯一键无重复，索引重建 + `-c` 通过；重复执行幂等。
+
 ## SHA-256 校验值
 
 ```text
-ece75136e1422ea50278e08651bc5b52c69f55b92ec789088dde8a7f36f41242  psasp-menu.exe
-b19008113a8cf2c72dfcea42f774a3b3028f187f13e92d27c33e5eb3a1026e71  psasp-data.exe
+3a3830365d93bffacc8ec17784883153c29d35d286f6f4ace6521df03651d4b2  psasp-menu.exe
+9d648a26d493df73b149dbf2f2c08617463bd887dcf6ac326fd8ed029f6e9e8c  psasp-data.exe
 ```

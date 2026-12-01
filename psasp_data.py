@@ -1587,6 +1587,25 @@ def _bus_num(name):
     return int(m.group(1)) if m else None
 
 
+def _bus_num_strict(name):
+    """只认已规范化的 Bus<数字>；Bus1*3 这类复制体返回 None（不能猜 * 后面的号）。"""
+    m = re.fullmatch(r"Bus(\d+)", (name or "").strip())
+    return int(m.group(1)) if m else None
+
+
+def bus_names_ready(db):
+    """母线名是否已统一成 Bus1..BusN；返回 (ok, 不合规的名字列表)。"""
+    path = Path(db) / (TABLES["bus"]["file"] + ".MYD")
+    if not path.exists():
+        return True, []
+    try:
+        recs, _ = Table("bus").read(db)
+    except SystemExit:
+        return False, ["（母线表读取失败）"]
+    bad = [r["Bus_Name"] for r in recs if _bus_num_strict(r["Bus_Name"]) is None]
+    return (not bad), bad
+
+
 def patch_field_names(db, t, mapping, field="ID_Name"):
     """按名字映射改某张表的一个字符串字段（空格补齐，符合 MySQL CHAR 规则）。"""
     path = Path(db) / (t.spec["file"] + ".MYD")
@@ -1622,11 +1641,18 @@ def write_fields(db, t, items):
     os.replace(tmp, path)
 
 
-def plan_acline_names(lines):
-    """按无序母线对分组 → L{小}{大}_{序号}；方向反的排后面并提示。"""
+def plan_acline_names(lines, normalize=False):
+    """按无序母线对分组 → L{小}{大}_{序号}。
+
+    normalize=True（要求母线名已是 Bus1..BusN）：
+      * 组内按 (ID_No, ID_Name) 排序，保住现有 _1/_2 的身份；
+      * 额外给出 new_idno = 0/1…，rev 表示需要交换 I/J；
+      * 排序按母线号，不看字符串。
+    """
+    num = _bus_num_strict if normalize else _bus_num
     groups = {}
     for r in lines:
-        ni, nj = _bus_num(r["I_Name"]), _bus_num(r["J_Name"])
+        ni, nj = num(r["I_Name"]), num(r["J_Name"])
         if ni is None or nj is None:
             continue
         key = (min(ni, nj), max(ni, nj))
@@ -1634,17 +1660,29 @@ def plan_acline_names(lines):
     plan, notes = [], []
     for key in sorted(groups):
         rs = groups[key]
-        rs.sort(key=lambda r: (0 if _bus_num(r["I_Name"]) < _bus_num(r["J_Name"]) else 1,
-                               r["ID_Name"]))
+        if normalize:
+            rs.sort(key=lambda r: (r["ID_No"], r["ID_Name"]))
+        else:
+            rs.sort(key=lambda r: (0 if num(r["I_Name"]) < num(r["J_Name"]) else 1,
+                                   r["ID_Name"]))
         for k, r in enumerate(rs, 1):
-            rev = _bus_num(r["I_Name"]) > _bus_num(r["J_Name"])
+            rev = num(r["I_Name"]) > num(r["J_Name"])
             new = "L%d%d_%d" % (key[0], key[1], k)
-            plan.append({"rec": r, "old": r["ID_Name"], "new": new,
-                         "conn": "%s-%s" % (r["I_Name"], r["J_Name"]), "rev": rev})
-            if rev:
+            item = {"rec": r, "old": r["ID_Name"], "new": new,
+                    "conn": "%s-%s" % (r["I_Name"], r["J_Name"]), "rev": rev}
+            if normalize:
+                item["new_idno"] = k - 1
+                if rev:
+                    notes.append("[方向] %s：%s→%s 翻转为 %s→%s"
+                                 % (new, r["I_Name"], r["J_Name"], r["J_Name"], r["I_Name"]))
+                if r["ID_No"] != k - 1:
+                    notes.append("[回路号] %s：ID_No %s → %d"
+                                 % (new, r["ID_No"], k - 1))
+            elif rev:
                 notes.append("[提示] %s 方向为 %s→%s（与 L%d%d_1 相反），不影响计算，"
                              "但潮流报表符号相反；暂稳故障请选 L%d%d_1"
                              % (new, r["I_Name"], r["J_Name"], key[0], key[1], key[0], key[1]))
+            plan.append(item)
     return plan, notes
 
 
@@ -1899,8 +1937,16 @@ def cmd_autoname(args, t):
     db = find_db_dir(args.db, for_write=True)
     recs, _ = t.read(db)
 
+    normalize = bool(getattr(args, "normalize_direction", False))
     if t.name == "acline":
-        plan, notes = plan_acline_names(recs)
+        if normalize:
+            ok, bad = bus_names_ready(db)
+            if not ok:
+                die("母线名还没统一成 Bus1..BusN（%s…）。\n"
+                    "    请先做母线重命名，再统一交流线方向/回路号：\n"
+                    "    母线名里带 * 时无法判断编号，这里不猜，避免把 L 名字算错。"
+                    % "、".join(bad[:4]))
+        plan, notes = plan_acline_names(recs, normalize=normalize)
     elif t.name == "generat":
         plan, notes = plan_generat_names(recs,
                                          by_bus=getattr(args, "bus", False),
@@ -1979,21 +2025,33 @@ def cmd_autoname(args, t):
     if clash:
         die("这些新名字已经存在，会撞主键：%s" % "、".join(clash))
 
-    real = [p for p in plan if p["old"] != p["new"]]
+    if normalize:
+        real = [p for p in plan
+                if p["old"] != p["new"] or p.get("rev")
+                or p["rec"]["ID_No"] != p["new_idno"]]
+    else:
+        real = [p for p in plan if p["old"] != p["new"]]
     only_flip = (t.name == "t2w" and getattr(args, "fix_direction", False)
                  and any(p.get("rev") for p in plan))
     if not real and not only_flip:
-        print("  当前名字已符合规则，无需改名。")
+        print("  当前名字/方向/回路号都已符合规则，无需改动。")
         return
     if not real and only_flip:
         print("  名字无需调整，只翻转方向。")
     plan = real or plan
 
     print("自动命名计划（%d 条）：" % len(plan))
-    rows = [{"原名": p["old"], "新名": p["new"], "连接": p["conn"],
-             "方向": "反向" if p.get("rev") else "正常",
-             "图中": "%d 处" % len(p["pos"]) if p["pos"] else "未上图"} for p in plan]
-    table_out(rows, ["原名", "新名", "连接", "方向", "图中"])
+    if normalize:
+        rows = [{"原名": p["old"], "新名": p["new"], "连接": p["conn"],
+                 "方向": "反向→翻转" if p.get("rev") else "正常",
+                 "ID_No": "%s→%d" % (p["rec"]["ID_No"], p["new_idno"]),
+                 "图中": "%d 处" % len(p["pos"]) if p["pos"] else "未上图"} for p in plan]
+        table_out(rows, ["原名", "新名", "连接", "方向", "ID_No", "图中"])
+    else:
+        rows = [{"原名": p["old"], "新名": p["new"], "连接": p["conn"],
+                 "方向": "反向" if p.get("rev") else "正常",
+                 "图中": "%d 处" % len(p["pos"]) if p["pos"] else "未上图"} for p in plan]
+        table_out(rows, ["原名", "新名", "连接", "方向", "图中"])
     for n in notes:
         print(n)
 
@@ -2026,6 +2084,22 @@ def cmd_autoname(args, t):
     try:
         mapping = {p["old"]: p["new"] for p in plan}
         print("[*] 已改名 %d 条" % patch_field_names(db, t, mapping))
+
+        if normalize:
+            flips = []
+            for p in plan:
+                r = p["rec"]
+                vals = {}
+                if p.get("rev"):
+                    vals.update({"I_Name": r["J_Name"], "J_Name": r["I_Name"],
+                                 "I_Break": r["J_Break"], "J_Break": r["I_Break"]})
+                if r["ID_No"] != p["new_idno"]:
+                    vals["ID_No"] = p["new_idno"]
+                if vals:
+                    flips.append((r, vals))
+            if flips:
+                write_fields(db, t, flips)
+                print("[*] 已统一方向/回路号：%d 条" % len(flips))
 
         if t.name == "t2w" and getattr(args, "fix_direction", False):
             flips = [(p["rec"], _flip_t2w(p["rec"])) for p in plan if p.get("rev")]
@@ -2069,6 +2143,24 @@ def cmd_autoname(args, t):
     if bad:
         die("校验不符（按记录 ID 比对）：%s；请 restore %s"
             % ("；".join("%s→%s 实际 %s" % b for b in bad[:5]), bak))
+
+    if normalize:
+        byid2 = {r["ID"]: r for r in recs2}
+        bad2 = []
+        for p in plan:
+            r0 = p["rec"]
+            r2 = byid2.get(r0["ID"])
+            if not r2:
+                bad2.append((p["new"], "记录丢失"))
+                continue
+            exp_i = r0["J_Name"] if p.get("rev") else r0["I_Name"]
+            exp_j = r0["I_Name"] if p.get("rev") else r0["J_Name"]
+            if (r2["I_Name"], r2["J_Name"], r2["ID_No"]) != (exp_i, exp_j, p["new_idno"]):
+                bad2.append((p["new"], "%s→%s ID_No=%s"
+                             % (r2["I_Name"], r2["J_Name"], r2["ID_No"])))
+        if bad2:
+            die("方向/回路号校验不符：%s；请 restore %s"
+                % ("；".join("%s %s" % b for b in bad2[:5]), bak))
     print("[√] 自动命名完成，共 %d 条。" % len(plan))
     if db_port_open() is not True:
         print("[*] 正在启动数据库服务 ...")
@@ -2376,6 +2468,10 @@ def main(default_table=None):
                                 help="自动命名：线路 L12_1 / 变压器 T1~Tn / 发电机 G7 / 负荷 LD2")
             p.add_argument("--fix-direction", action="store_true",
                            help="变压器方向反了时自动翻转 I/J、接线、零序、变比")
+            p.add_argument("--normalize-direction", dest="normalize_direction",
+                           action="store_true",
+                           help="交流线统一 I小→J大（换 I/J 与 I_Break/J_Break），"
+                                "并按 _1/_2 规范 ID_No=0/1（要求母线名已是 Bus1..BusN）")
             p.add_argument("--seq", action="store_true",
                            help="负荷改用顺序编号 LD1..LDn")
             p.add_argument("--bus", action="store_true",
