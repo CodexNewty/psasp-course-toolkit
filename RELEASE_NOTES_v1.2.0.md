@@ -69,6 +69,6 @@ psasp-data.exe --db "<工程>\db" lf-jobs ^
 ## SHA-256 校验值
 
 ```text
-710ba4c69ff849338a30278cccfda7604d862d271e145e185ede14364b02d9ce  psasp-menu.exe
-7059fd29914dc6a3a0ee75d67629f5c4a0fd33414c5b4b1a1655fbd862c0972e  psasp-data.exe
+584930797fc09b50faba38b6ce579fa1e1821373bf21ceb478ab4f7db5d03618  psasp-menu.exe
+96bde6bf4eef0ec0382e09c2237db0eaade68acd4822ae3d3f866a6ce6dbcb4f  psasp-data.exe
 ```

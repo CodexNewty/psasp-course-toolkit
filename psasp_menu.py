@@ -1542,7 +1542,9 @@ def jobs_flow(db):
         print("  检测到工程内有多个潮流作业，请选择基准大方式潮流：")
         for idx_lf, nm in enumerate(lf_names, 1):
             print("    %d) %s" % (idx_lf, nm))
-        lf_sel = ask_num("  请选择基准潮流编号（0 返回）：", [0] + list(range(1, len(lf_names) + 1)))
+        lf_sel = ask_num("  请选择基准潮流编号（0 返回）：",
+                         [0] + list(range(1, len(lf_names) + 1)),
+                         "输入 1 = %s" % lf_names[0])
         if lf_sel == "0":
             return
         lf_job = lf_names[int(lf_sel) - 1]

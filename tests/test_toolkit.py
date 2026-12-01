@@ -267,6 +267,43 @@ class TestAclineNormalize(unittest.TestCase):
         self.assertEqual([p["rev"] for p in plan], [False, True])
 
 
+class TestCallSignatures(unittest.TestCase):
+    """静态检查：本工程内函数调用不能缺少必填位置参数（曾出现 ask_num 少传 example）。"""
+
+    FILES = ("psasp_menu.py", "psasp_data.py", "psasp_jobs.py", "psasp_lf_jobs.py")
+
+    def test_local_calls_supply_required_args(self):
+        import ast
+        problems = []
+        for fname in self.FILES:
+            tree = ast.parse((ROOT / fname).read_text(encoding="utf-8"))
+            sigs = {}
+            for node in tree.body:
+                if isinstance(node, ast.FunctionDef):
+                    pos = node.args.posonlyargs + node.args.args
+                    req = len(pos) - len(node.args.defaults)
+                    sigs[node.name] = ([a.arg for a in pos], req,
+                                       bool(node.args.vararg), bool(node.args.kwarg))
+            for node in ast.walk(tree):
+                if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Name)):
+                    continue
+                name = node.func.id
+                if name not in sigs:
+                    continue
+                params, req, vararg, kwarg = sigs[name]
+                if vararg or kwarg:
+                    continue
+                supplied = set(params[:len(node.args)])
+                if any(kw.arg is None for kw in node.keywords):
+                    continue
+                supplied |= {kw.arg for kw in node.keywords if kw.arg}
+                missing = [n for n in params[:req] if n not in supplied]
+                if missing:
+                    problems.append("%s:%d %s() 缺少 %s"
+                                    % (fname, node.lineno, name, ", ".join(missing)))
+        self.assertEqual(problems, [], "\n".join(problems))
+
+
 class TestPsaspDataSafety(unittest.TestCase):
     def test_all_5_tables_rec_len(self):
         expected = {"acline": 1285, "load": 757, "generat": 821, "t2w": 1067, "bus": 445}
