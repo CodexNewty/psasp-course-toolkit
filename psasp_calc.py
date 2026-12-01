@@ -331,49 +331,53 @@ def export_csvs(res, out_dir):
 
 
 def write_batch_scripts(out_dir, psasp_data_path):
+    is_exe = str(psasp_data_path).strip().lower().endswith(".exe")
+    runner = '"%TOOL%"' if is_exe else 'python "%TOOL%"'
     big_bat = f"""@echo off
 setlocal
-if "%~1"=="" (
-    echo 用法: %~nx0 ^<工程db目录^> [--yes]
-    echo 示例: %~nx0 "D:\\Program Files (x86)\\PSASP7\\.program\\B1_Grid\\db"
-    echo 写入: %~nx0 "D:\\Program Files (x86)\\PSASP7\\.program\\B1_Grid\\db" --yes
-    exit /b 1
-)
+if "%~1"=="" goto :usage
 set DB=%~1
 set FLAG=%~2
 set TOOL={psasp_data_path}
 set CSVDIR=%~dp0csv
 
 echo === [1/5] 母线 bus ===
-python "%TOOL%" bus apply "%CSVDIR%\\bus.csv" --db "%DB%" %FLAG%
+{runner} bus apply "%CSVDIR%\\bus.csv" --db "%DB%" %FLAG% || exit /b 1
 echo === [2/5] 交流线 acline ===
-python "%TOOL%" acline apply "%CSVDIR%\\acline.csv" --db "%DB%" %FLAG%
+{runner} acline apply "%CSVDIR%\\acline.csv" --db "%DB%" %FLAG% || exit /b 1
 echo === [3/5] 变压器 t2w ===
-python "%TOOL%" t2w apply "%CSVDIR%\\t2w.csv" --db "%DB%" %FLAG%
+{runner} t2w apply "%CSVDIR%\\t2w.csv" --db "%DB%" %FLAG% || exit /b 1
 echo === [4/5] 发电机 generat (大方式) ===
-python "%TOOL%" generat apply "%CSVDIR%\\generat_big.csv" --db "%DB%" %FLAG%
+{runner} generat apply "%CSVDIR%\\generat_big.csv" --db "%DB%" %FLAG% || exit /b 1
 echo === [5/5] 负荷 load (大方式) ===
-python "%TOOL%" load apply "%CSVDIR%\\load_big.csv" --db "%DB%" %FLAG%
+{runner} load apply "%CSVDIR%\\load_big.csv" --db "%DB%" %FLAG% || exit /b 1
 endlocal
+exit /b 0
+:usage
+echo 用法: %~nx0 ^<工程db目录^> [--yes]
+echo 示例: %~nx0 "D:\\Program Files (x86)\\PSASP7\\.program\\DEMO_Grid\\db"
+echo 写入: %~nx0 "D:\\Program Files (x86)\\PSASP7\\.program\\DEMO_Grid\\db" --yes
+exit /b 1
 """
     small_bat = f"""@echo off
 setlocal
-if "%~1"=="" (
-    echo 用法: %~nx0 ^<工程db目录^> [--yes]
-    echo 示例: %~nx0 "D:\\Program Files (x86)\\PSASP7\\.program\\B1_Grid\\db"
-    echo 写入: %~nx0 "D:\\Program Files (x86)\\PSASP7\\.program\\B1_Grid\\db" --yes
-    exit /b 1
-)
+if "%~1"=="" goto :usage
 set DB=%~1
 set FLAG=%~2
 set TOOL={psasp_data_path}
 set CSVDIR=%~dp0csv
 
 echo === [1/2] 发电机 generat (小方式: 仅保留开机机组) ===
-python "%TOOL%" generat apply "%CSVDIR%\\generat_small.csv" --db "%DB%" %FLAG%
+{runner} generat apply "%CSVDIR%\\generat_small.csv" --db "%DB%" %FLAG% || exit /b 1
 echo === [2/2] 负荷 load (小方式: 日最小负荷) ===
-python "%TOOL%" load apply "%CSVDIR%\\load_small.csv" --db "%DB%" %FLAG%
+{runner} load apply "%CSVDIR%\\load_small.csv" --db "%DB%" %FLAG% || exit /b 1
 endlocal
+exit /b 0
+:usage
+echo 用法: %~nx0 ^<工程db目录^> [--yes]
+echo 示例: %~nx0 "D:\\Program Files (x86)\\PSASP7\\.program\\DEMO_Grid\\db"
+echo 写入: %~nx0 "D:\\Program Files (x86)\\PSASP7\\.program\\DEMO_Grid\\db" --yes
+exit /b 1
 """
     (out_dir / "apply_big_mode.bat").write_bytes(big_bat.replace("\r\n", "\n").replace("\n", "\r\n").encode("gbk"))
     (out_dir / "apply_small_mode.bat").write_bytes(small_bat.replace("\r\n", "\n").replace("\n", "\r\n").encode("gbk"))
@@ -414,9 +418,10 @@ def write_markdown_report(cfg, res, out_dir):
         )
     lines.append("")
 
+    lines.append("> **工程假设说明**：变压器零序阻抗若题目未单列，按常规工程假设取 `X0 = X1, R0 = 0`（三相短路不受影响，接地故障受影响）；发电机 `Rate_MVA = 100` 为系统基准归算值（与已归算至 `SB=100MVA` 的 `Xd'/Xd''/X2/Tj` 自洽）。\n")
     lines.append("## 4. 发电机参数（已归算至 $S_B=100\\text{ MVA}$，PSASP 同步机模型 0，`Sn=100`）\n")
     gen_cfg = cfg["generators"]
-    lines.append(f"- 功率裕度：`{gen_cfg['reserve_ratio']*100:.0f}%`，厂用电率：`{gen_cfg['aux_power_ratio']*100:.0f}%`\n")
+    lines.append(f"- 功率裕度：`{gen_cfg['reserve_ratio']*100:.1f}%`，厂用电率：`{gen_cfg['aux_power_ratio']*100:.1f}%`\n")
     lines.append("| 机组 | 母线 | 节点类型 | 额定 $S_N$(MVA) | 发电毛出力(MW) | 上网净出力(MW) | `Pg`(p.u.) | `Pmax/Pmin`(p.u.) | `Xd'`(100) | `Xd''`(100) | `X2`(100) | `Tj`(100) | 大/小方式 |")
     lines.append("|---|---|---|---:|---:|---:|---:|---|---:|---:|---:|---:|---|")
     for gb, gs in zip(res["gens_big"], res["gens_small"]):
@@ -717,8 +722,8 @@ def main():
     args = ap.parse_args()
 
     cfg_path = Path(args.config)
-    cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
-    out_dir = Path(args.out) if args.out else (cfg_path.parent.parent / "output" / cfg["case_id"])
+    cfg = json.loads(cfg_path.read_text(encoding="utf-8-sig"))
+    out_dir = Path(args.out) if args.out else (Path(__file__).resolve().parent / "output" / cfg["case_id"])
     out_dir.mkdir(parents=True, exist_ok=True)
 
     res = compute_all(cfg)
@@ -726,7 +731,12 @@ def main():
     p_big, p_small = export_menu_jsons(cfg, res, out_dir)
     write_batch_scripts(out_dir, args.psasp_data)
     md_path = write_markdown_report(cfg, res, out_dir)
-    png_path = None if args.no_plot else draw_blueprint(cfg, res, out_dir)
+    png_path = None
+    if not args.no_plot:
+        try:
+            png_path = draw_blueprint(cfg, res, out_dir)
+        except ImportError:
+            print("[i] 未安装 matplotlib，跳过绘制建模参考图（其余参数表/CSV/JSON 均已生成）。")
 
     print(f"[OK] {cfg['case_id']} 计算与导出完成 -> {out_dir}")
     print(f"  - 参数总表: {md_path}")

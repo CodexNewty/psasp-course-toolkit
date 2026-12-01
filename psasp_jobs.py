@@ -249,8 +249,8 @@ def infer_faults_from_case(case_cfg):
     fault_pct = int(round(float(tf.get("location_pct", 50.0))))
 
     seq = tf.get("sequence") or []
-    # 情况 1: 结构化 sequence [{"t_s": 2.0, "event": "..."}, ...]
-    if len(seq) >= 3 and all(s.get("t_s", 0) > 0 for s in seq):
+    # 情况 1: 结构化 sequence [{"t_s": 2.0, "event": "..."}, ...]（至少 4 个时刻）
+    if len(seq) >= 4 and all(s.get("t_s", 0) > 0 for s in seq):
         times = [float(s["t_s"]) for s in seq]
         descs = [str(s.get("event", "")) for s in seq]
         def _kind(txt):

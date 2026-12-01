@@ -24,7 +24,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import psasp_data as core  # noqa: E402
 
-VERSION = "1.1.1"
+VERSION = "1.1.2"
 
 # 单线图排版模块：优先 exe 同级（打包后已内嵌，源码运行时才需要），可用 PSASP_LAYOUT_DIR 指定
 for _cand in (core.app_dir(),
@@ -92,7 +92,7 @@ def load_name_map():
     if not MAP_FILE.exists():
         return {}
     try:
-        d = json.loads(MAP_FILE.read_text(encoding="utf-8"))
+        d = json.loads(MAP_FILE.read_text(encoding="utf-8-sig"))
     except Exception as e:
         print("  [!] 名字映射.json 解析失败：%s" % e)
         return {}
@@ -459,7 +459,7 @@ def read_json_text():
         if not p.exists():
             print("  [x] 文件不存在：%s" % p)
             return None
-        return p.read_text(encoding="utf-8")
+        return p.read_text(encoding="utf-8-sig")
     lines = [first]
     while True:
         line = input()
@@ -1085,7 +1085,7 @@ def import_json_flow(db):
     text, label = None, ""
     if sel != "8":
         f = files[int(sel) - 1]
-        text = f.read_text(encoding="utf-8")
+        text = f.read_text(encoding="utf-8-sig")
         try:
             label = "文件：%s" % f.relative_to(JSON_DIR)
         except ValueError:
@@ -1654,6 +1654,10 @@ def docx_flow(db=None, initial=None):
         print("  [x] 文件不存在：%s" % p)
         pause()
         return
+    if p.suffix.lower() == ".doc":
+        print("  [x] 不支持旧版 .doc 格式，请先在 Word / WPS 中「另存为 .docx」后再导入。")
+        pause()
+        return
 
     print("\n  正在解析 %s ..." % p.name)
     try:
@@ -1665,6 +1669,9 @@ def docx_flow(db=None, initial=None):
     units = cfg.get("generators", {}).get("units", [])
     loads = cfg.get("loads", {}).get("items", [])
     print("  题号 %s：机组 %d 台，负荷 %d 个" % (cfg.get("case_id"), len(units), len(loads)))
+    if cfg.get("_defaults"):
+        print("  [!] 以下字段在 Word 中未匹配到，已使用默认值（请务必核对生成的 JSON）：")
+        print("      %s" % "，".join(cfg["_defaults"]))
     if not units or not loads:
         print("  [!] 没识别到机组/负荷，题目格式可能不匹配（仍可继续，但请核对生成的 JSON）")
 
@@ -1694,6 +1701,11 @@ def docx_flow(db=None, initial=None):
     try:
         cases_dir.mkdir(parents=True, exist_ok=True)
         cfg_path = cases_dir / ("case_%s.json" % (cfg.get("case_id") or "CUSTOM"))
+        if cfg_path.exists():
+            if not ask_yes("  [!] %s 已存在，确认覆盖" % cfg_path.name, default=True):
+                print("  已取消。")
+                pause()
+                return
         cfg_path.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
     except OSError as e:
         print("  [x] 写不了题目配置：%s" % e)

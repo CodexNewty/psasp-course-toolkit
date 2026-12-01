@@ -38,9 +38,11 @@ def _norm_sign(s):
     return s.replace("＋", "+").replace("－", "-").replace("—", "-").replace(" ", "")
 
 
-def _float_match(pattern, text, default=None, flags=re.S):
+def _float_match(pattern, text, default=None, flags=re.S, defaults_log=None, field_label=None):
     m = re.search(pattern, text, flags)
     if not m:
+        if defaults_log is not None and field_label:
+            defaults_log.append(f"{field_label}={default}")
         return default
     return float(_norm_sign(m.group(1)))
 
@@ -72,8 +74,10 @@ def parse_docx(docx_path):
     m_id = re.search(r"([A-Za-z]\d+)", raw_title) or re.search(r"([A-Za-z]\d+)", Path(docx_path).stem)
     case_id = m_id.group(1).upper() if m_id else "CUSTOM"
 
+    defaults_used = []
     # 2. 基准电压
-    ub_hv = _float_match(r"电压恒定在\s*([\d.]+)\s*kV", full_text, 230.0)
+    ub_hv = _float_match(r"电压恒定在\s*([\d.]+)\s*kV", full_text, 230.0,
+                         defaults_log=defaults_used, field_label="UB_HV_kV")
 
     # 3. 负荷表 (Table 0)
     loads_items = []
@@ -93,20 +97,29 @@ def parse_docx(docx_path):
                     "Q_max_Mvar": float(m_pq.group(2)),
                 })
 
-    daily_lf = _float_match(r"日负荷率[：:]\s*([\d.]+)", full_text, 0.84)
-    min_lf = _float_match(r"日最小负荷系数[：:]\s*([\d.]+)", full_text, 0.62)
+    daily_lf = _float_match(r"日负荷率[：:]\s*([\d.]+)", full_text, 0.84,
+                            defaults_log=defaults_used, field_label="日负荷率")
+    min_lf = _float_match(r"日最小负荷系数[：:]\s*([\d.]+)", full_text, 0.62,
+                          defaults_log=defaults_used, field_label="日最小负荷系数")
 
     # 4. 线路单位参数
     m_model = re.search(r"型号均为\s*([A-Za-z0-9×*xX\-]+)", full_text)
     line_model = m_model.group(1).replace("*", "×") if m_model else "LGJ-2×300"
 
-    r1 = _float_match(r"正序参数[^;\n]*?r\s*=\s*([\d.]+)", full_text, 0.054)
-    x1 = _float_match(r"正序参数[^;\n]*?x\s*=\s*([\d.]+)", full_text, 0.308)
-    c1 = _float_match(r"正序参数[^;\n]*?C\s*=\s*([\d.]+)", full_text, 0.0116)
-    r0 = _float_match(r"零序参数[^;\n]*?r0\s*=\s*([\d.]+)", full_text, 0.204)
-    x0 = _float_match(r"零序参数[^;\n]*?x0\s*=\s*([\d.]+)", full_text, 0.968)
-    c0 = _float_match(r"零序参数[^;\n]*?C0\s*=\s*([\d.]+)", full_text, 0.0078)
-    rate_a = _float_match(r"最大电流[：:]\s*([\d.]+)\s*A", full_text, 1190.0)
+    r1 = _float_match(r"正序参数[^;\n]*?r\s*=\s*([\d.]+)", full_text, 0.054,
+                      defaults_log=defaults_used, field_label="r1")
+    x1 = _float_match(r"正序参数[^;\n]*?x\s*=\s*([\d.]+)", full_text, 0.308,
+                      defaults_log=defaults_used, field_label="x1")
+    c1 = _float_match(r"正序参数[^;\n]*?C\s*=\s*([\d.]+)", full_text, 0.0116,
+                      defaults_log=defaults_used, field_label="C1")
+    r0 = _float_match(r"零序参数[^;\n]*?r0\s*=\s*([\d.]+)", full_text, 0.204,
+                      defaults_log=defaults_used, field_label="r0")
+    x0 = _float_match(r"零序参数[^;\n]*?x0\s*=\s*([\d.]+)", full_text, 0.968,
+                      defaults_log=defaults_used, field_label="x0")
+    c0 = _float_match(r"零序参数[^;\n]*?C0\s*=\s*([\d.]+)", full_text, 0.0078,
+                      defaults_log=defaults_used, field_label="C0")
+    rate_a = _float_match(r"最大电流[：:]\s*([\d.]+)\s*A", full_text, 1190.0,
+                          defaults_log=defaults_used, field_label="最大电流A")
 
     # 5. 发电机表 (Table 1)
     units = []
@@ -161,15 +174,20 @@ def parse_docx(docx_path):
         if not picked:
             units[0]["online_small"] = True
 
-    reserve_pct = _float_match(r"保留\s*([\d.]+)%\s*的?功率裕度", full_text, 10.0)
-    aux_pct = _float_match(r"厂用电[^%\n]*?([\d.]+)%", full_text, 8.0)
+    reserve_pct = _float_match(r"保留\s*([\d.]+)%\s*的?功率裕度", full_text, 10.0,
+                               defaults_log=defaults_used, field_label="功率裕度%")
+    aux_pct = _float_match(r"厂用电[^%\n]*?([\d.]+)%", full_text, 8.0,
+                           defaults_log=defaults_used, field_label="厂用电%")
 
     # 6. 升压变参数
     vs_matches = [float(v) for v in re.findall(r"Vs%\s*=\s*([\d.]+)%", full_text)]
     if not vs_matches:
         vs_matches = [11.0]
-    u_hv_nom = _float_match(r"变比\s*[\d.]+\s*kV\s*/\s*([\d.]+)\s*kV", full_text, 242.0)
-    tap_pct = _float_match(r"运行在\s*([+\-＋－]?\s*[\d.]+)%", full_text, 0.0)
+        defaults_used.append("Vs%=11.0")
+    u_hv_nom = _float_match(r"变比\s*[\d.]+\s*kV\s*/\s*([\d.]+)\s*kV", full_text, 242.0,
+                            defaults_log=defaults_used, field_label="主变高压额定kV")
+    tap_pct = _float_match(r"运行在\s*([+\-＋－]?\s*[\d.]+)%", full_text, 0.0,
+                           defaults_log=defaults_used, field_label="主变抽头%")
 
     transformers = []
     for i, u in enumerate(units):
@@ -198,8 +216,9 @@ def parse_docx(docx_path):
     sl_x2 = _float_match(r"X2\s*=\s*([\d.]+)", sl_line, sl_xdp)
     sl_tj = _float_match(r"TJ\s*=\s*([\d.]+)", sl_line, 1000.0)
 
-    # 8. 暂态故障描述
-    tf_dur = _float_match(r"仿真时长\s*([\d.]+)\s*s", full_text, 10.0)
+    # 8. 暂态故障描述（同时兼容「仿真时长 10s」与「仿真时间取 15s」）
+    tf_dur = _float_match(r"仿真(?:时长|时间)[^\d\n]{0,6}([\d.]+)\s*s", full_text, 10.0,
+                          defaults_log=defaults_used, field_label="暂态仿真时长s")
     m_tf_line = re.search(r"[（(]1[)）][^\n]+", full_text)
     tf_desc = m_tf_line.group(0).strip() if m_tf_line else ""
     m_fault_bus = re.search(r"(?:节点|#)(\d+)[^%\n]*?发电厂G[^%\n]*?([\d.]+)%", tf_desc)
@@ -283,6 +302,8 @@ def parse_docx(docx_path):
             "sequence": [{"t_s": 0.0, "event": tf_desc}] if tf_desc else [],
         },
     }
+    if defaults_used:
+        cfg["_defaults"] = defaults_used
     return cfg, fault_i_bus, fault_pct
 
 
@@ -330,8 +351,8 @@ def prompt_corridors(fault_i_bus, fault_pct):
     print("\n" + "=" * 62)
     print("请对照弹出的拓扑图，输入双回线路的「起点 终点 长度(km)」")
     print("  · 电厂 G 可以直接输入 G 或 6")
-    print("  · 支持一行全输完（逗号隔开），例如:")
-    print("      1 2 20，1 3 20，2 4 10，4 5 12，5 G 24，3 G 24")
+    print("  · 支持一行全输完（逗号隔开），虚构示例（请按自己题目拓扑图填写）:")
+    print("      1 2 15，1 3 18，2 4 14，4 5 16，5 G 22，3 G 25")
     print("  · 也支持一行输一条；全部输完后直接按回车结束")
     if fault_i_bus:
         print(f"  · 提示: 暂态故障在 {fault_i_bus} -> Bus6 方向，该线路请把 {fault_i_bus.replace('Bus','')} 写在前面")
@@ -391,6 +412,10 @@ def main():
     print(f"  · 升压主变 : {len(cfg['transformers'])} 台（Vs%={t0.get('Vs_pct')}%, 抽头 {t0.get('tap_pct',0):+.1f}%）")
     print(f"  · 平衡节点 : Xd'={cfg['slack']['Xdp_pu']}, Tj={cfg['slack']['Tj_s']} s")
 
+    if cfg.get("_defaults"):
+        print(f"  [!] 注意：以下字段在 Word 中未匹配到，已使用默认值（请务必核对 JSON）：")
+        print("      " + "，".join(cfg["_defaults"]))
+
     if args.lines:
         cfg["corridors"] = parse_lines_arg(args.lines, fault_i_bus, fault_pct)
     else:
@@ -404,6 +429,11 @@ def main():
     script_dir = Path(__file__).resolve().parent
     out_json = Path(args.out_json) if args.out_json else (script_dir / "cases" / f"case_{cfg['case_id']}.json")
     out_json.parent.mkdir(parents=True, exist_ok=True)
+    if out_json.exists() and not args.lines:
+        ans = input(f"[!] {out_json.name} 已存在，确认覆盖？[Y/n]: ").strip().lower()
+        if ans in ("n", "no"):
+            print("已取消写入。")
+            return
     out_json.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
     print(f"\n[OK] 已生成题目配置: {out_json}")
 

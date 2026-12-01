@@ -320,7 +320,8 @@ def all_projects():
 
 
 def discover(verbose=False):
-    """把安装目录/MySQL/端口/服务名/工程库都探出来，填进 CFG。"""
+    """把安装目录/MySQL/端口/服务名/工程库都探出来，填进 CFG（优先级：命令行 > 环境变量 > 配置文件 > 自动探测）。"""
+    cfg_file = load_config()
     install = find_install_dir()
     CFG["install"] = install
     mysql, port = read_mysql_conf(install) if install else (None, None)
@@ -328,12 +329,22 @@ def discover(verbose=False):
         CFG["mysql"] = mysql
     elif mysql:
         CFG["mysql"] = mysql          # 目录不存在也记下来，报告里能看出问题
-    if port and not os.environ.get("PSASP_PORT"):
-        CFG["port"] = port
+    if not os.environ.get("PSASP_PORT"):
+        if cfg_file.get("port"):
+            try:
+                CFG["port"] = int(cfg_file["port"])
+            except (ValueError, TypeError):
+                pass
+        elif port:
+            CFG["port"] = port
     CFG["datadir"] = find_datadir(CFG["mysql"])
-    svc = find_service(CFG["mysql"])
-    if svc and not os.environ.get("PSASP_SERVICE"):
-        CFG["service"] = svc
+    if not os.environ.get("PSASP_SERVICE"):
+        if cfg_file.get("service"):
+            CFG["service"] = str(cfg_file["service"])
+        else:
+            svc = find_service(CFG["mysql"])
+            if svc:
+                CFG["service"] = svc
     if verbose:
         print("PSASP 安装目录 : %s" % (install or "未找到"))
         if install and CFG.get("home_src"):
@@ -484,6 +495,7 @@ def _bus_fields():
 TABLES = {
     "acline": {
         "cn": "交流线", "file": "cdb_acline", "fields": _acline_fields(),
+        "rec_len": 1285,
         "key": ["ID_Name", "GrpName"],
         "view": ["ID_Name", "GrpName", "I_Name", "J_Name", "Unit", "Owner",
                  "R1", "X1", "B1_Half", "R0", "X0", "B0_Half",
@@ -502,6 +514,7 @@ TABLES = {
     },
     "load": {
         "cn": "负荷", "file": "cdb_load", "fields": _load_fields(),
+        "rec_len": 757,
         "key": ["ID_Name", "GrpName"],
         "view": ["ID_Name", "GrpName", "Node_Name", "No_Load", "Unit",
                  "Pl", "Ql", "V0", "Angle", "Qmax", "Qmin", "Pmax", "Pmin", "Valid"],
@@ -722,7 +735,7 @@ def service_start(timeout=20):
     注意：PSASP 自己也会尝试启动服务，但它不会重连 —— 所以必须由我们把服务先起好。"""
     if db_port_open() is True:
         return True
-    subprocess.run("net start %s" % CFG["service"], shell=True, capture_output=True)
+    subprocess.run(["net", "start", CFG["service"]], capture_output=True)
     waited = 0.0
     while waited < timeout:
         if db_port_open() is True:
@@ -1231,6 +1244,9 @@ def read_nodes(db):
     if not path.exists():
         return []
     raw = path.read_bytes()
+    if len(raw) % NODE_REC != 0:
+        die("cdb_node.MYD 字节长度(%d)不是预期记录长度(%d)的整数倍，版本可能不匹配，已拒绝操作。"
+            % (len(raw), NODE_REC))
     out = []
     for i in range(len(raw) // NODE_REC):
         b = i * NODE_REC
@@ -1720,16 +1736,22 @@ def plan_unit_names(recs, prefix, use_seq=False):
 
 
 def _flip_t2w(rec):
-    """把变压器两端对调：接线互换、零序 IG↔JG、变比取倒数、中性点阻抗 I↔J。"""
+    """把变压器两端对调：接线互换、零序 IG↔JG、变比取倒数(0保持0)、中性点阻抗与分接头 I↔J。"""
     return {
         "I_Name": rec["J_Name"], "J_Name": rec["I_Name"],
         "I_Conn": rec["J_Conn"], "J_Conn": rec["I_Conn"],
         "Zero_Conn": {"IG": "JG", "JG": "IG"}.get(rec["Zero_Conn"], rec["Zero_Conn"]),
-        "Tk": (1.0 / rec["Tk"]) if rec["Tk"] else 1.0,
+        "Tk": (1.0 / rec["Tk"]) if rec["Tk"] else 0.0,
         "Rz0I": rec["Rz0J"], "Xz0I": rec["Xz0J"],
         "Rz0J": rec["Rz0I"], "Xz0J": rec["Xz0I"],
         "Rz0Iohm": rec["Rz0Johm"], "Xz0Iohm": rec["Xz0Johm"],
         "Rz0Johm": rec["Rz0Iohm"], "Xz0Johm": rec["Xz0Iohm"],
+        "TapMax1": rec.get("TapMax2", 0), "TapMax2": rec.get("TapMax1", 0),
+        "TapMin1": rec.get("TapMin2", 0), "TapMin2": rec.get("TapMin1", 0),
+        "P0_Tap1": rec.get("P0_Tap2", 0), "P0_Tap2": rec.get("P0_Tap1", 0),
+        "Vstep_Tap1": rec.get("Vstep_Tap2", 0.0), "Vstep_Tap2": rec.get("Vstep_Tap1", 0.0),
+        "V0_Tap1": rec.get("V0_Tap2", 0.0), "V0_Tap2": rec.get("V0_Tap1", 0.0),
+        "Vpos_Tap1": rec.get("Vpos_Tap2", 0), "Vpos_Tap2": rec.get("Vpos_Tap1", 0),
     }
 
 

@@ -1,0 +1,186 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+psasp-course-toolkit 离线回归测试套件（不依赖真实 PSASP 环境）
+运行方式: python -m unittest discover -s tests -v
+"""
+
+import json
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+import docx_to_json
+import psasp_calc
+import psasp_data
+import psasp_jobs
+import slg_layout
+
+
+class TestPsaspCalc(unittest.TestCase):
+    def test_demo_compute_and_bat_exe_runner(self):
+        cfg = json.loads((ROOT / "cases" / "case_DEMO.json").read_text(encoding="utf-8-sig"))
+        res = psasp_calc.compute_all(cfg)
+        self.assertAlmostEqual(res["ZB"], 529.0, places=4)
+        self.assertEqual(len(res["lines"]), 12)
+        self.assertEqual(len(res["t2w"]), 3)
+        self.assertEqual(len(res["gens_big"]), 4)
+        self.assertEqual(len(res["loads_big"]), 4)
+
+        with tempfile.TemporaryDirectory() as td:
+            out_dir = Path(td)
+            psasp_calc.write_batch_scripts(out_dir, "psasp-data.exe")
+            big_txt = (out_dir / "apply_big_mode.bat").read_bytes().decode("gbk")
+            self.assertNotIn('python "%TOOL%"', big_txt)
+            self.assertIn('"%TOOL%" bus apply', big_txt)
+
+            psasp_calc.write_batch_scripts(out_dir, r"%~dp0..\..\psasp_data.py")
+            big_py = (out_dir / "apply_big_mode.bat").read_bytes().decode("gbk")
+            self.assertIn('python "%TOOL%" bus apply', big_py)
+
+    def test_markdown_has_engineering_notes_and_decimal_aux(self):
+        cfg = json.loads((ROOT / "cases" / "case_DEMO.json").read_text(encoding="utf-8-sig"))
+        res = psasp_calc.compute_all(cfg)
+        with tempfile.TemporaryDirectory() as td:
+            md = psasp_calc.write_markdown_report(cfg, res, Path(td))
+            txt = md.read_text(encoding="utf-8")
+            self.assertIn("7.5%", txt)
+            self.assertIn("X0 = X1", txt)
+
+
+class TestPsaspJobs(unittest.TestCase):
+    def test_infer_faults_demo_4_points(self):
+        cfg = json.loads((ROOT / "cases" / "case_DEMO.json").read_text(encoding="utf-8-sig"))
+        dur, fline, fpct, segs = psasp_jobs.infer_faults_from_case(cfg)
+        self.assertEqual(dur, 10.0)
+        self.assertEqual(fline, "L36_1")
+        self.assertEqual(fpct, 50)
+        self.assertEqual(len(segs), 3)
+        self.assertEqual(segs[0], (2.0, 2.2, "ABG"))
+        self.assertEqual(segs[1], (2.5, 2.8, "ABG"))
+        self.assertEqual(segs[2], (2.8, 10.0, "OPEN"))
+
+    def test_infer_faults_3_items_no_index_error(self):
+        cfg = {
+            "transient_fault": {
+                "duration_s": 10.0,
+                "line": "L36_1",
+                "location_pct": 40,
+                "sequence": [
+                    {"t_s": 1.0, "event": "ABG"},
+                    {"t_s": 1.2, "event": "clear"},
+                    {"t_s": 2.0, "event": "ABG"},
+                ],
+            }
+        }
+        _, _, _, segs = psasp_jobs.infer_faults_from_case(cfg)
+        self.assertEqual(segs, [])
+
+
+class TestDocxToJson(unittest.TestCase):
+    def test_safe_import_without_python_docx(self):
+        with mock.patch.dict(sys.modules, {"docx": None}):
+            sys.modules.pop("docx_to_json", None)
+            import docx_to_json as reloaded
+            self.assertIsNone(reloaded.docx)
+            with self.assertRaises(ImportError):
+                reloaded.parse_docx("nonexistent.docx")
+
+    def test_duration_regex_matches_both_wordings(self):
+        defaults = []
+        v1 = docx_to_json._float_match(
+            r"仿真(?:时长|时间)[^\d\n]{0,6}([\d.]+)\s*s", "仿真时长10s", 10.0,
+            defaults_log=defaults, field_label="dur"
+        )
+        v2 = docx_to_json._float_match(
+            r"仿真(?:时长|时间)[^\d\n]{0,6}([\d.]+)\s*s", "仿真时间取 15s", 10.0,
+            defaults_log=defaults, field_label="dur"
+        )
+        v3 = docx_to_json._float_match(
+            r"仿真(?:时长|时间)[^\d\n]{0,6}([\d.]+)\s*s", "无匹配文本", 10.0,
+            defaults_log=defaults, field_label="dur"
+        )
+        self.assertEqual(v1, 10.0)
+        self.assertEqual(v2, 15.0)
+        self.assertEqual(v3, 10.0)
+        self.assertEqual(defaults, ["dur=10.0"])
+
+
+class TestPsaspDataSafety(unittest.TestCase):
+    def test_all_5_tables_rec_len(self):
+        expected = {"acline": 1285, "load": 757, "generat": 821, "t2w": 1067, "bus": 445}
+        for name, exp in expected.items():
+            t = psasp_data.Table(name)
+            self.assertEqual(t.rec_len, exp)
+            self.assertEqual(psasp_data.TABLES[name]["rec_len"], exp)
+
+    def test_round_half_up(self):
+        self.assertEqual(psasp_data.round_half_up(2.5, 0), 3.0)
+        self.assertEqual(psasp_data.round_half_up(0.005, 2), 0.01)
+
+    def test_flip_t2w_involution_and_zero_tk(self):
+        rec = {
+            "I_Name": "Bus7", "J_Name": "Bus6",
+            "I_Conn": "D", "J_Conn": "YG", "Zero_Conn": "JG",
+            "Tk": 1.25,
+            "Rz0I": 0.1, "Xz0I": 0.2, "Rz0J": 0.3, "Xz0J": 0.4,
+            "Rz0Iohm": 1.0, "Xz0Iohm": 2.0, "Rz0Johm": 3.0, "Xz0Johm": 4.0,
+            "TapMax1": 5, "TapMax2": 9, "TapMin1": -5, "TapMin2": -9,
+            "P0_Tap1": 1, "P0_Tap2": 2, "Vstep_Tap1": 2.5, "Vstep_Tap2": 1.25,
+            "V0_Tap1": 13.8, "V0_Tap2": 242.0, "Vpos_Tap1": 0, "Vpos_Tap2": 2,
+        }
+        flipped = psasp_data._flip_t2w(rec)
+        self.assertAlmostEqual(flipped["Tk"], 0.8, places=6)
+        self.assertEqual(flipped["Zero_Conn"], "IG")
+        self.assertEqual(flipped["V0_Tap1"], 242.0)
+        self.assertEqual(flipped["V0_Tap2"], 13.8)
+        restored = psasp_data._flip_t2w(flipped)
+        for k, v in rec.items():
+            if isinstance(v, float):
+                self.assertAlmostEqual(restored[k], v, places=6)
+            else:
+                self.assertEqual(restored[k], v)
+
+        rec_zero = dict(rec, Tk=0.0)
+        self.assertEqual(psasp_data._flip_t2w(rec_zero)["Tk"], 0.0)
+
+    def test_psasp_running_fail_closed_on_timeout(self):
+        err = subprocess.TimeoutExpired("tasklist", 10)
+        with mock.patch("subprocess.run", side_effect=err):
+            self.assertIsNone(psasp_data.psasp_running())
+            self.assertIsNone(psasp_jobs.psasp_running())
+            self.assertIsNone(slg_layout.psasp_running())
+
+    def test_find_service_none_returns_none(self):
+        self.assertIsNone(psasp_data.find_service(None))
+
+    def test_read_nodes_rejects_misaligned_file(self):
+        with tempfile.TemporaryDirectory() as td:
+            db = Path(td)
+            (db / "cdb_node.MYD").write_bytes(b"\xff" * 100)
+            with self.assertRaises(SystemExit):
+                psasp_data.read_nodes(db)
+
+    def test_discover_reads_config_port_and_service(self):
+        fake_cfg = {"port": 3309, "service": "custom_psasp_mysql"}
+        orig_port, orig_svc = psasp_data.CFG["port"], psasp_data.CFG["service"]
+        try:
+            with mock.patch.object(psasp_data, "load_config", return_value=fake_cfg), \
+                 mock.patch.object(psasp_data, "find_install_dir", return_value=None), \
+                 mock.patch.dict("os.environ", {}, clear=False):
+                psasp_data.discover(verbose=False)
+                self.assertEqual(psasp_data.CFG["port"], 3309)
+                self.assertEqual(psasp_data.CFG["service"], "custom_psasp_mysql")
+        finally:
+            psasp_data.CFG["port"], psasp_data.CFG["service"] = orig_port, orig_svc
+
+
+if __name__ == "__main__":
+    unittest.main()
