@@ -46,7 +46,7 @@ except Exception:
 
 try:
     import docx_to_json as d2j  # noqa: E402
-except Exception:
+except (Exception, SystemExit):
     d2j = None
 
 try:
@@ -935,10 +935,21 @@ def build_json_jobs(db, data):
 
 
 def write_multi(db, jobs):
-    """一次停服务，逐表备份写入并回读校验。"""
+    """一次停服务，全表预检后逐表备份写入并回读校验。"""
     total = sum(len(c) for _t, c, _e in jobs)
-    if core.psasp_running():
-        print("\n  [x] PSASP 还开着，请先关闭软件。")
+    # 全部参与表先做结构长度闸门，绝不只检 jobs[0]
+    bad_tables = [(core.TABLES[tt.name]["cn"], getattr(tt, "len_bad", 0))
+                  for tt, _c, _e in jobs if getattr(tt, "len_bad", 0)]
+    if bad_tables:
+        print("\n  [x] 以下数据表结构长度异常，整批拒绝写入：")
+        for cn, rem in bad_tables:
+            print("      - %s（尾部多出 %d 字节）" % (cn, rem))
+        pause()
+        return
+    pr = core.psasp_running()
+    if pr is not False:
+        print("\n  [x] %s" % ("PSASP 还开着，请先关闭软件。" if pr is True
+                              else "无法确认 PSASP 是否已关闭（tasklist 失败），安全起见拒绝写入。"))
         pause()
         return
     stop = False
@@ -975,12 +986,13 @@ def write_multi(db, jobs):
         print("\n  [√] 合计 %d 处写入并回读校验通过。" % total)
     except SystemExit:
         print("  [x] 写入被中止。")
-    if core.db_port_open() is not True:
-        print("  [*] 正在启动数据库服务 ...")
-        if core.service_start():
-            print("  [√] 服务已启动，可以直接打开 PSASP。")
-        else:
-            print("  [!] 服务没起来，请手动执行：net start %s" % core.CFG["service"])
+    finally:
+        if stop or core.db_port_open() is not True:
+            print("  [*] 正在启动数据库服务 ...")
+            if core.service_start():
+                print("  [√] 服务已启动，可以直接打开 PSASP。")
+            else:
+                print("  [!] 服务没起来，请手动执行：net start %s" % core.CFG["service"])
     pause()
 
 
@@ -1272,6 +1284,25 @@ def jobs_flow(db):
     print("  将写入：静态安全 N-1 / N-2、三相短路（国标 GB/T 15544, C=1.1）、暂态稳定故障序列")
     print("  和改数据一样：需要关闭 PSASP、停 MySQL 服务。")
     print()
+    # 选择基准大方式潮流作业（不再写死 作业_1，兼容 大方式 等自定义名）
+    lf_names = jobs_mod.list_lf_jobs(db)
+    if not lf_names:
+        print("  [x] 工程里还没有已创建的潮流作业（lf_case 为空），请先在 PSASP 里算完大方式潮流。")
+        pause()
+        return
+    if len(lf_names) == 1:
+        lf_job = lf_names[0]
+        print("  基准潮流：%s（工程内唯一潮流作业，已自动选用）\n" % lf_job)
+    else:
+        print("  检测到工程内有多个潮流作业，请选择基准大方式潮流：")
+        for idx_lf, nm in enumerate(lf_names, 1):
+            print("    %d) %s" % (idx_lf, nm))
+        lf_sel = ask_num("  请选择基准潮流编号（0 返回）：", [0] + list(range(1, len(lf_names) + 1)))
+        if lf_sel == "0":
+            return
+        lf_job = lf_names[int(lf_sel) - 1]
+        print()
+
     cases = _list_cases()
     shown = cases[:8]
     for i, f in enumerate(shown, 1):
@@ -1283,7 +1314,8 @@ def jobs_flow(db):
     if sel == "0":
         return
 
-    kw = dict(case=None, fault_line=None, fault_pct=None, duration=None, faults=None)
+    kw = dict(case=None, lf_job=lf_job, fault_line=None, fault_pct=None, duration=None, faults=None,
+              myisamchk_exe=core._myisamchk(), port=core.CFG["port"])
     if sel == "8":
         print("\n  直接回车 = 用默认值（不提供故障线路则只写 N-1/N-2 和短路）。")
         line = input("  故障线路名（如 L36_1）：").strip()
@@ -1313,8 +1345,10 @@ def jobs_flow(db):
         print("  已取消。")
         pause()
         return
-    if core.psasp_running():
-        print("\n  [x] PSASP 还开着，请先关闭软件再写入。")
+    pr = core.psasp_running()
+    if pr is not False:
+        print("\n  [x] %s" % ("PSASP 还开着，请先关闭软件再写入。" if pr is True
+                              else "无法确认 PSASP 是否已关闭（tasklist 失败），安全起见拒绝写入。"))
         pause()
         return
 
@@ -1333,18 +1367,24 @@ def jobs_flow(db):
         stop = True
 
     print()
-    rc = jobs_mod.run_jobs(db, write=True, quiet=True, **kw)
-    if rc:
-        print("\n  [x] 写入失败（返回码 %d），请按上面的提示处理。" % rc)
-        pause()
-        return
-    print("\n  [√] 作业写入完成。")
-    if stop or core.db_port_open() is not True:
-        print("  [*] 正在启动数据库服务 ...")
-        if core.service_start():
-            print("  [√] 服务已启动，可以直接打开 PSASP。")
+    try:
+        if not core.guard_write(False, stop, db, None):
+            pause()
+            return
+        rc = jobs_mod.run_jobs(db, write=True, quiet=True, **kw)
+        if rc:
+            print("\n  [x] 写入失败（返回码 %d），请按上面的提示处理。" % rc)
         else:
-            print("  [!] 服务没起来，请手动执行：net start %s" % core.CFG["service"])
+            print("\n  [√] 作业写入完成。")
+    except SystemExit:
+        print("\n  [x] 写入被中止。")
+    finally:
+        if stop or core.db_port_open() is not True:
+            print("  [*] 正在启动数据库服务 ...")
+            if core.service_start():
+                print("  [√] 服务已启动，可以直接打开 PSASP。")
+            else:
+                print("  [!] 服务没起来，请手动执行：net start %s" % core.CFG["service"])
     pause()
 
 
@@ -1598,8 +1638,8 @@ def docx_flow(db=None, initial=None):
     cls()
     print("【从题目 Word 一键算参】")
     print()
-    if d2j is None or calc_mod is None:
-        print("  [x] 缺少 docx_to_json / psasp_calc 模块，这个功能不可用。")
+    if d2j is None or calc_mod is None or getattr(d2j, "docx", None) is None:
+        print("  [x] 缺少 python-docx 或算参模块，请先运行: pip install python-docx")
         pause()
         return
     if initial is not None:

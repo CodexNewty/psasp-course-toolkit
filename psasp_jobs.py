@@ -37,6 +37,7 @@ import subprocess
 import sys
 import time
 from collections import defaultdict
+from itertools import combinations
 from pathlib import Path
 
 MYSQL_TYPES = {
@@ -45,12 +46,72 @@ MYSQL_TYPES = {
 }
 
 
-def find_myisamchk():
-    for drive in "CDEF":
-        p = Path(f"{drive}:\\mysql_psasp\\bin\\myisamchk.exe")
+def _discover_mysql_conf():
+    """从 PSASP_HOME / 注册表 / 常见安装目录读取 MYSQL_INSTALL_DIR.TXT 的 (mysql_dir, port)。"""
+    cands = []
+    env_home = os.environ.get("PSASP_HOME")
+    if env_home:
+        cands.append(Path(env_home))
+    try:
+        import winreg
+        for p in (r"SOFTWARE\WOW6432Node\PSASP", r"SOFTWARE\PSASP"):
+            for hive in (winreg.HKEY_LOCAL_MACHINE, winreg.HKEY_CURRENT_USER):
+                try:
+                    with winreg.OpenKey(hive, p) as k:
+                        v, _ = winreg.QueryValueEx(k, "Install_Dir")
+                        if v:
+                            cands.append(Path(v))
+                except OSError:
+                    pass
+    except ImportError:
+        pass
+    for drive in "CDEFGH":
+        for sub in (r"Program Files (x86)\PSASP7", r"Program Files\PSASP7", "PSASP7", "PSASP"):
+            cands.append(Path(f"{drive}:\\{sub}"))
+    mysql_dir, port = None, 3308
+    for root in cands:
+        conf = root / "MYSQL_INSTALL_DIR.TXT"
+        if conf.exists():
+            for line in conf.read_bytes().decode("gbk", "replace").splitlines():
+                if "=" not in line:
+                    continue
+                k, v = line.split("=", 1)
+                k, v = k.strip().lower(), v.strip()
+                if k == "path" and v:
+                    mysql_dir = Path(v)
+                elif k == "port":
+                    try:
+                        port = int(v)
+                    except ValueError:
+                        pass
+            break
+    if os.environ.get("PSASP_PORT"):
+        try:
+            port = int(os.environ["PSASP_PORT"])
+        except ValueError:
+            pass
+    return mysql_dir, port
+
+
+def find_myisamchk(mysql_dir=None):
+    if mysql_dir:
+        p = Path(mysql_dir) / "bin" / "myisamchk.exe"
         if p.exists():
             return p
-    return None
+    m_dir, _ = _discover_mysql_conf()
+    if m_dir:
+        p = m_dir / "bin" / "myisamchk.exe"
+        if p.exists():
+            return p
+    for drive in "CDEFGH":
+        for sub in (r"mysql_psasp\bin\myisamchk.exe",
+                    r"Program Files (x86)\PSASP7\MYSQL\bin\myisamchk.exe",
+                    r"Program Files\PSASP7\MYSQL\bin\myisamchk.exe"):
+            p = Path(f"{drive}:\\{sub}")
+            if p.exists():
+                return p
+    hit = shutil.which("myisamchk")
+    return Path(hit) if hit else None
 
 
 def parse_frm(frm_path):
@@ -140,19 +201,27 @@ def pack_record(reclen, cols, values, template=None, hdr_hex=None):
 
 
 def psasp_running():
+    """三态检测 PSASP.exe：True 运行中 / False 未运行 / None 检测失败（安全起见阻止写入）。"""
     try:
         r = subprocess.run(["tasklist", "/FI", "IMAGENAME eq PSASP.exe"], capture_output=True, timeout=10)
-        return b"PSASP.exe" in (r.stdout or b"")
+        if r.returncode != 0:
+            return None
+        return b"psasp.exe" in (r.stdout or b"").lower()
     except Exception:
-        return False
+        return None
 
 
-def port_open(port=3308):
+def port_open(port=None):
+    """三态检测 MySQL 端口：True 监听中 / False 拒绝连接 / None 超时不确定。"""
+    if port is None:
+        _, port = _discover_mysql_conf()
     try:
-        with socket.create_connection(("127.0.0.1", port), timeout=0.5):
+        with socket.create_connection(("127.0.0.1", int(port)), timeout=0.6):
             return True
-    except OSError:
+    except ConnectionRefusedError:
         return False
+    except OSError:
+        return None
 
 
 def parse_faults_cli(faults_str):
@@ -293,9 +362,18 @@ def ensure_table_schema(db, tbl):
     return False
 
 
+def list_lf_jobs(db):
+    """返回工程 lf_case 中所有非空潮流作业名列表。"""
+    db = Path(db)
+    if not (db / "lf_case.MYD").exists():
+        return []
+    _, _, lf_rows = read_table(db, "lf_case")
+    return [r.get("Case_Name") for r in lf_rows if r.get("Case_Name")]
+
+
 def run_jobs(db, case=None, lf_job="作业_1", duration=None, fault_line=None,
              fault_pct=None, faults=None, line_limit=80, write=False,
-             backup_root=None, quiet=False, force=False):
+             backup_root=None, quiet=False, force=False, myisamchk_exe=None, port=None):
     """预演或写入作业表。返回 0 成功；2 参数/数据问题；3 PSASP 未关；4 服务未停；5 缺 myisamchk；6 索引失败。"""
     db = Path(db)
     if not (db / "lf_case.MYD").exists():
@@ -320,12 +398,19 @@ def run_jobs(db, case=None, lf_job="作业_1", duration=None, fault_line=None,
             continue
         key = tuple(sorted((r["I_Name"], r["J_Name"])))
         pairs[key].append(r)
-    n2_groups = [grp for grp in pairs.values() if len(grp) >= 2]
+    n2_groups = []
+    for grp in pairs.values():
+        if len(grp) == 2:
+            n2_groups.append(grp)
+        elif len(grp) > 2:
+            print(f"[!] {grp[0]['I_Name']} <-> {grp[0]['J_Name']} 有 {len(grp)} 回并联线，按两两组合生成 N-2。")
+            for pair2 in combinations(grp, 2):
+                n2_groups.append(list(pair2))
 
     dur, fline, fpct, segs = 10.0, "", 50, []
     if case:
         try:
-            cfg = json.loads(Path(case).read_text(encoding="utf-8"))
+            cfg = json.loads(Path(case).read_text(encoding="utf-8-sig"))
         except Exception as e:
             print(f"[x] 读不了题目 JSON（{case}）：{e}")
             return 2
@@ -339,9 +424,28 @@ def run_jobs(db, case=None, lf_job="作业_1", duration=None, fault_line=None,
     if faults:
         segs = parse_faults_cli(faults)
 
+    myisamchk = Path(myisamchk_exe) if myisamchk_exe else find_myisamchk()
+    if not myisamchk or not myisamchk.exists():
+        print("[x] 找不到 myisamchk.exe（需重建 .MYI 索引），无法写入作业表。")
+        return 5
+
+    # 预演检查已有作业（提示整表覆盖影响）
+    existing_notes = []
+    for tbl, label in (("sa_case", "静态安全"), ("sc_case", "短路"), ("st_case", "暂稳")):
+        if (db / f"{tbl}.MYD").exists() and (db / f"{tbl}.frm").exists():
+            try:
+                _, _, erows = read_table(db, tbl)
+                enames = [r.get("Case_Name") for r in erows if r.get("Case_Name")]
+                if enames:
+                    existing_notes.append(f"{label}已有作业 {enames}")
+            except Exception:
+                pass
+
     if not quiet:
         print(f"目标工程库 : {db}")
         print(f"基准潮流   : {lf_job} (Case_No = {lf_no})")
+        if existing_notes:
+            print("[!] 注意：写入将覆盖以下已有作业表记录 -> " + "；".join(existing_notes))
         print("\n将要写入以下 4 项计算作业配置：")
         print(f"  [1] 静态安全 N1_Check : 全网 N-1（线路/主变监视阈值 {line_limit}%）")
         print(f"  [2] 静态安全 N2_Check : 自动识别 {len(n2_groups)} 组同塔双回开断：")
@@ -361,16 +465,17 @@ def run_jobs(db, case=None, lf_job="作业_1", duration=None, fault_line=None,
         return 0
 
     if not force:
-        if psasp_running():
+        pr = psasp_running()
+        if pr is True:
             print("[x] 检测到 PSASP.exe 正在运行！请先关闭 PSASP 再写入。")
             return 3
-        if port_open(3308):
-            print("[x] 检测到 MySQL 服务(端口 3308)仍在运行！请先 net stop mysql_psasp。")
+        if pr is None:
+            print("[x] 无法确认 PSASP.exe 是否已关闭（tasklist 失败），安全起见已拒绝写入。")
+            return 3
+        po = port_open(port)
+        if po is True:
+            print(f"[x] 检测到 MySQL 服务(端口 {port or _discover_mysql_conf()[1]})仍在运行！请先停止服务。")
             return 4
-    myisamchk = find_myisamchk()
-    if not myisamchk:
-        print("[x] 找不到 myisamchk.exe（需重建 .MYI 索引），已放弃写入。")
-        return 5
 
     target_tables = ["sa_case", "sa_overlimit", "sa_outcase", "sc_case", "sc_calcon"]
     if fline and segs:
@@ -378,7 +483,9 @@ def run_jobs(db, case=None, lf_job="作业_1", duration=None, fault_line=None,
     root = Path(backup_root) if backup_root else Path(__file__).resolve().parent / "backups"
     bak_dir = root / f"before_jobs_{time.strftime('%Y%m%d_%H%M%S')}"
     bak_dir.mkdir(parents=True, exist_ok=True)
+    existed_before = {}
     for t in target_tables:
+        existed_before[t] = any((db / f"{t}{ext}").exists() for ext in (".frm", ".MYD", ".MYI"))
         for ext in (".frm", ".MYD", ".MYI"):
             src = db / f"{t}{ext}"
             if src.exists():
@@ -391,100 +498,125 @@ def run_jobs(db, case=None, lf_job="作业_1", duration=None, fault_line=None,
     now_t6 = time.strftime("%H%M%S")
     written_tables = []
 
-    sa_ready = all(ensure_table_schema(db, t) for t in ("sa_case", "sa_overlimit", "sa_outcase"))
-    if sa_ready:
-        rl, cols = parse_frm(db / "sa_case.frm")
-        sa_rows = [
-            pack_record(rl, cols, {
-                "ID": 1, "Case_No": 1, "Case_Name": "N1_Check",
-                "Case_Lf": lf_no, "Scheme_Type": 1, "OverLimit": 1,
-                "Cal_Date": now_d, "Cal_Time": now_t,
-            }, hdr_hex="01fc"),
-            pack_record(rl, cols, {
-                "ID": 2, "Case_No": 2, "Case_Name": "N2_Check",
-                "Case_Lf": lf_no, "Scheme_Type": 2, "OverLimit": 1,
-                "Cal_Date": now_d, "Cal_Time": now_t,
-            }, hdr_hex="01fc"),
-        ]
-        (db / "sa_case.MYD").write_bytes(b"".join(sa_rows))
+    def _rollback_all():
+        for t in target_tables:
+            if existed_before.get(t):
+                for ext in (".frm", ".MYD", ".MYI"):
+                    bsrc = bak_dir / f"{t}{ext}"
+                    if bsrc.exists():
+                        shutil.copy2(bsrc, db / bsrc.name)
+            else:
+                for ext in (".frm", ".MYD", ".MYI"):
+                    p = db / f"{t}{ext}"
+                    if p.exists():
+                        p.unlink()
 
-        rl, cols = parse_frm(db / "sa_overlimit.frm")
-        ov_rows = [
-            pack_record(rl, cols, {
-                "Case_No": cno, "WatchBus": 1, "MaxBus": 20,
-                "WatchLine": 1, "LineLimit": line_limit, "MaxLine": 50,
-                "WatchTrans": 1, "TransLimit": line_limit, "MaxTrans": 20,
-            }, hdr_hex="01f0")
-            for cno in (1, 2)
-        ]
-        (db / "sa_overlimit.MYD").write_bytes(b"".join(ov_rows))
+    try:
+        sa_ready = all(ensure_table_schema(db, t) for t in ("sa_case", "sa_overlimit", "sa_outcase"))
+        if sa_ready:
+            rl, cols = parse_frm(db / "sa_case.frm")
+            sa_rows = [
+                pack_record(rl, cols, {
+                    "ID": 1, "Case_No": 1, "Case_Name": "N1_Check",
+                    "Case_Lf": lf_no, "Scheme_Type": 1, "OverLimit": 1,
+                    "Cal_Date": now_d, "Cal_Time": now_t,
+                }, hdr_hex="01fc"),
+                pack_record(rl, cols, {
+                    "ID": 2, "Case_No": 2, "Case_Name": "N2_Check",
+                    "Case_Lf": lf_no, "Scheme_Type": 2, "OverLimit": 1,
+                    "Cal_Date": now_d, "Cal_Time": now_t,
+                }, hdr_hex="01fc"),
+            ]
+            (db / "sa_case.MYD").write_bytes(b"".join(sa_rows))
 
-        rl, cols = parse_frm(db / "sa_outcase.frm")
-        out_rows = []
-        rec_id = 1
-        for out_no, grp in enumerate(n2_groups, start=1):
-            for line in grp:
-                out_rows.append(pack_record(rl, cols, {
-                    "ID": rec_id, "Case_No": 2, "Out_No": out_no,
-                    "ID_Name": line["ID_Name"], "Type": 6, "subType": -1,
-                    "I_Name": line["I_Name"], "J_Name": line["J_Name"],
-                    "Id_No": line.get("ID_No", 0), "Vlevel": 230.0, "RATIO": 100,
-                }, hdr_hex="01f0"))
-                rec_id += 1
-        (db / "sa_outcase.MYD").write_bytes(b"".join(out_rows))
-        written_tables += ["sa_case", "sa_overlimit", "sa_outcase"]
-    else:
-        print("[!] 当前工程尚未初始化静态安全分析表(sa_case)，已跳过 N-1/N-2。")
+            rl, cols = parse_frm(db / "sa_overlimit.frm")
+            ov_rows = [
+                pack_record(rl, cols, {
+                    "Case_No": cno, "WatchBus": 1, "MaxBus": 20,
+                    "WatchLine": 1, "LineLimit": line_limit, "MaxLine": 50,
+                    "WatchTrans": 1, "TransLimit": line_limit, "MaxTrans": 20,
+                }, hdr_hex="01f0")
+                for cno in (1, 2)
+            ]
+            (db / "sa_overlimit.MYD").write_bytes(b"".join(ov_rows))
 
-    if all(ensure_table_schema(db, t) for t in ("sc_case", "sc_calcon")):
-        rl, cols = parse_frm(db / "sc_case.frm")
-        sc_row = pack_record(rl, cols, {
-            "Case_No": 1, "Case_Name": "作业1", "Scheme": "1", "Case_Lf": lf_no,
-            "Function": 1, "Type_Fault": 1, "All_Fault": 1, "Voltage": -1,
-            "Simple_F": 1, "Scneirong": 1, "Scfangshi": 31,
-            "Date": now_d8, "Time": now_t6, "CalcMethod": 2,
-        }, hdr_hex="010000")
-        (db / "sc_case.MYD").write_bytes(sc_row)
+            rl, cols = parse_frm(db / "sa_outcase.frm")
+            out_rows = []
+            rec_id = 1
+            for out_no, grp in enumerate(n2_groups, start=1):
+                for line in grp:
+                    out_rows.append(pack_record(rl, cols, {
+                        "ID": rec_id, "Case_No": 2, "Out_No": out_no,
+                        "ID_Name": line["ID_Name"], "Type": 6, "subType": -1,
+                        "I_Name": line["I_Name"], "J_Name": line["J_Name"],
+                        "Id_No": line.get("ID_No", 0), "Vlevel": 230.0, "RATIO": 100,
+                    }, hdr_hex="01f0"))
+                    rec_id += 1
+            (db / "sa_outcase.MYD").write_bytes(b"".join(out_rows))
+            written_tables += ["sa_case", "sa_overlimit", "sa_outcase"]
+        else:
+            print("[!] 当前工程尚未初始化静态安全分析表(sa_case)，已跳过 N-1/N-2。")
 
-        rl, cols = parse_frm(db / "sc_calcon.frm")
-        scc_row = pack_record(rl, cols, {
-            "ID": 1, "Case_No": 1, "Tc": 1, "Tncp": 1, "Tngp": 1,
-            "Tnk": 1, "Tnb": 1, "C": 1.1, "Tgb": 1, "TIks": 1,
-            "T": 0.02, "TLoad": 1, "TLoadM": 1,
-        }, hdr_hex="f9")
-        (db / "sc_calcon.MYD").write_bytes(scc_row)
-        written_tables += ["sc_case", "sc_calcon"]
+        if all(ensure_table_schema(db, t) for t in ("sc_case", "sc_calcon")):
+            rl, cols = parse_frm(db / "sc_case.frm")
+            sc_row = pack_record(rl, cols, {
+                "Case_No": 1, "Case_Name": "作业1", "Scheme": "1", "Case_Lf": lf_no,
+                "Function": 1, "Type_Fault": 1, "All_Fault": 1, "Voltage": -1,
+                "Simple_F": 1, "Scneirong": 1, "Scfangshi": 31,
+                "Date": now_d8, "Time": now_t6, "CalcMethod": 2,
+            }, hdr_hex="010000")
+            (db / "sc_case.MYD").write_bytes(sc_row)
 
-    if fline and segs and all(ensure_table_schema(db, t) for t in ("st_case", "st_fault")):
-        rl, cols, existing_st = read_table(db, "st_case")
-        tmpl_raw = existing_st[0]["__raw__"] if existing_st else None
-        st_rows = []
-        if tmpl_raw and existing_st[0].get("Case_No", 0) == 0:
-            st_rows.append(tmpl_raw)
-        st_rows.append(pack_record(rl, cols, {
-            "ID": 2, "Case_Name": "作业_1", "Case_No": 1, "Case_LF": lf_no,
-            "T_Total": dur, "DT_Step": 0.01, "Ctrl_Fault": 1,
-            "Calculate": -1.0, "CAL_DATE": now_d, "CAL_TIME": now_t,
-            "Nfault": len(segs), "RTRatio": 100, "MNetwork": 1,
-            "MctrlNodeNo": -1, "MCommNet": 1, "Eps": 0.0005,
-            "Ctrl_SOT": 1, "Gv3": 0.7, "Gv4": 1.5, "Gv5": 0.5,
-        }, template=tmpl_raw))
-        (db / "st_case.MYD").write_bytes(b"".join(st_rows))
+            rl, cols = parse_frm(db / "sc_calcon.frm")
+            scc_row = pack_record(rl, cols, {
+                "ID": 1, "Case_No": 1, "Tc": 1, "Tncp": 1, "Tngp": 1,
+                "Tnk": 1, "Tnb": 1, "C": 1.1, "Tgb": 1, "TIks": 1,
+                "T": 0.02, "TLoad": 1, "TLoadM": 1,
+            }, hdr_hex="f9")
+            (db / "sc_calcon.MYD").write_bytes(scc_row)
+            written_tables += ["sc_case", "sc_calcon"]
+        else:
+            print("[!] 当前工程尚未初始化短路表(sc_case)，已跳过三相短路作业。")
 
-        rl, cols = parse_frm(db / "st_fault.frm")
-        sf_rows = build_fault_rows(cols, rl, 1, fline, fpct, segs)
-        (db / "st_fault.MYD").write_bytes(b"".join(sf_rows))
-        written_tables += ["st_case", "st_fault"]
+        if fline and segs:
+            if all(ensure_table_schema(db, t) for t in ("st_case", "st_fault")):
+                rl, cols, existing_st = read_table(db, "st_case")
+                tmpl_raw = existing_st[0]["__raw__"] if existing_st else None
+                st_rows = []
+                if tmpl_raw and existing_st[0].get("Case_No", 0) == 0:
+                    st_rows.append(tmpl_raw)
+                st_rows.append(pack_record(rl, cols, {
+                    "ID": 2, "Case_Name": "作业_1", "Case_No": 1, "Case_LF": lf_no,
+                    "T_Total": dur, "DT_Step": 0.01, "Ctrl_Fault": 1,
+                    "Calculate": -1.0, "CAL_DATE": now_d, "CAL_TIME": now_t,
+                    "Nfault": len(segs), "RTRatio": 100, "MNetwork": 1,
+                    "MctrlNodeNo": -1, "MCommNet": 1, "Eps": 0.0005,
+                    "Ctrl_SOT": 1, "Gv3": 0.7, "Gv4": 1.5, "Gv5": 0.5,
+                }, template=tmpl_raw))
+                (db / "st_case.MYD").write_bytes(b"".join(st_rows))
 
-    print("[*] 正在用 myisamchk -rq 重建 MyISAM 索引 ...")
-    for t in written_tables:
-        r = subprocess.run([str(myisamchk), "-rq", str(db / f"{t}.MYI")],
-                           capture_output=True, text=True)
-        if r.returncode != 0:
-            print(f"[x] {t} 索引重建失败:\n{r.stderr}\n请从 {bak_dir} 恢复。")
-            return 6
+                rl, cols = parse_frm(db / "st_fault.frm")
+                sf_rows = build_fault_rows(cols, rl, 1, fline, fpct, segs)
+                (db / "st_fault.MYD").write_bytes(b"".join(sf_rows))
+                written_tables += ["st_case", "st_fault"]
+            else:
+                print("[!] 当前工程尚未初始化暂稳表(st_case)，已跳过暂态稳定作业。")
+
+        print("[*] 正在用 myisamchk -rq 重建 MyISAM 索引 ...")
+        for t in written_tables:
+            r = subprocess.run([str(myisamchk), "-rq", str(db / f"{t}.MYI")],
+                               capture_output=True, text=True)
+            if r.returncode != 0:
+                raise RuntimeError(f"{t} 索引重建失败:\n{r.stderr}")
+    except BaseException as e:
+        print(f"[x] 作业写入出错，正在自动回滚全部表：{e}")
+        _rollback_all()
+        print(f"[*] 已全部回滚到备份：{bak_dir}")
+        if isinstance(e, (KeyboardInterrupt, SystemExit)):
+            raise
+        return 6
+
     print(f"[√] 全部 {len(written_tables)} 张作业表写入并重建索引完成！")
-    print("下一步：net start mysql_psasp，打开 PSASP 直接点“计算”。")
     return 0
 
 

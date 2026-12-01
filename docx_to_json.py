@@ -31,8 +31,7 @@ from pathlib import Path
 try:
     import docx
 except ImportError:
-    print("[x] 缺少 python-docx 库，请先运行: pip install python-docx", file=sys.stderr)
-    sys.exit(1)
+    docx = None
 
 
 def _norm_sign(s):
@@ -62,6 +61,8 @@ def extract_first_image(docx_path):
 
 
 def parse_docx(docx_path):
+    if docx is None:
+        raise ImportError("缺少 python-docx 库，请先运行: pip install python-docx")
     doc = docx.Document(docx_path)
     full_text = "\n".join(p.text.strip() for p in doc.paragraphs if p.text.strip())
 

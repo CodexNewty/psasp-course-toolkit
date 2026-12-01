@@ -218,8 +218,11 @@ def find_datadir(mysql_dir):
 
 
 def find_service(mysql_dir):
-    """按 ImagePath 找 mysqld 对应的服务名（纯注册表读取，不依赖 sc.exe）。"""
+    """按 ImagePath 找 mysqld 对应的服务名（仅精确匹配完整 mysql_dir，不猜测无关 MySQL 服务）。"""
     import winreg
+    if not mysql_dir:
+        return None
+    md = str(mysql_dir).lower().rstrip("\\/") + "\\"
     base = r"SYSTEM\CurrentControlSet\Services"
     try:
         with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, base) as root:
@@ -227,15 +230,14 @@ def find_service(mysql_dir):
             names = [winreg.EnumKey(root, i) for i in range(n)]
     except OSError:
         return None
-    hit = None
+    hits = []
     for name in names:
-        img = _reg_get(winreg.HKEY_LOCAL_MACHINE, base + "\\" + name, "ImagePath")
-        if not img or "mysqld" not in str(img).lower():
+        img = str(_reg_get(winreg.HKEY_LOCAL_MACHINE, base + "\\" + name, "ImagePath") or "").lower()
+        if "mysqld" not in img:
             continue
-        if mysql_dir and str(mysql_dir).lower()[:12] in str(img).lower():
-            return name
-        hit = hit or name
-    return hit
+        if md in img:
+            hits.append(name)
+    return hits[0] if len(hits) == 1 else None
 
 
 def is_project_dir(d):
@@ -671,13 +673,20 @@ def die(msg, code=1):
     sys.exit(code)
 
 
+class WriteAbort(Exception):
+    """写盘或重建索引失败时抛出，由事务块统一回滚后再终止。"""
+
+
 def psasp_running():
+    """检测 PSASP.exe 是否在运行。返回 True / False / None(检测失败，调用方应按阻止处理)。"""
     try:
         r = subprocess.run(["tasklist", "/FI", "IMAGENAME eq PSASP.exe"],
                            capture_output=True, timeout=15)
-        return b"PSASP.exe" in (r.stdout or b"")
+        if r.returncode != 0:
+            return None
+        return b"psasp.exe" in (r.stdout or b"").lower()
     except Exception:
-        return False
+        return None
 
 
 def db_port_open(timeout=0.6):
@@ -845,11 +854,14 @@ def guard_write(force, stop_service, db=None, table=None):
 
     def blocked():
         msgs = []
-        if psasp_running():
+        pr = psasp_running()
+        if pr is True:
             msgs.append("PSASP.exe 正在运行")
+        elif pr is None:
+            msgs.append("无法确认 PSASP.exe 是否在运行（tasklist 超时或失败，安全起见拒绝写入）")
         port = db_port_open()
         if port is True:
-            msgs.append("MySQL 服务 %s 正在运行（3308 在监听）" % CFG["service"])
+            msgs.append("MySQL 服务 %s 正在运行（%d 在监听）" % (CFG["service"], CFG["port"]))
         if db and not dir_writable(db):
             msgs.append("对数据目录没有写权限（需要用管理员身份运行）")
         elif myd is not None and file_locked(myd):
@@ -863,11 +875,14 @@ def guard_write(force, stop_service, db=None, table=None):
         warn("跳过环境检查（--force）：" + "；".join(problems))
         return True
     if stop_service:
-        if psasp_running():
+        pr = psasp_running()
+        if pr is True:
             die("PSASP.exe 还开着，先关掉软件再来。")
+        if pr is None:
+            die("无法确认 PSASP.exe 是否已关闭（tasklist 失败），请确认后重试或加 --force。")
         if port is True or (myd is not None and file_locked(myd)):
             print("[*] 正在停止 MySQL 服务 %s ..." % CFG["service"])
-            subprocess.run("net stop %s" % CFG["service"], shell=True)
+            subprocess.run(["net", "stop", CFG["service"]], capture_output=True)
             time.sleep(1.0)
             problems, _ = blocked()
             if not problems:
@@ -1279,14 +1294,14 @@ def _myisamchk():
 
 
 def _rebuild_index_file(db, base_name, exe):
-    """按文件基名重建 .MYI（服务必须是停的）。"""
+    """按文件基名重建 .MYI（服务必须是停的）。失败抛 WriteAbort 以便事务块统一回滚。"""
     base = str(Path(db) / base_name)
     r = subprocess.run([str(exe), "-r", "-q", base], capture_output=True)
     if r.returncode != 0:
-        die("重建索引失败：\n%s" % (r.stdout + r.stderr).decode("gbk", "replace")[:800])
+        raise WriteAbort("重建索引失败：\n%s" % (r.stdout + r.stderr).decode("gbk", "replace")[:800])
     chk = subprocess.run([str(exe), "-c", base], capture_output=True)
     if chk.returncode != 0:
-        die("索引检查未通过：\n%s" % (chk.stdout + chk.stderr).decode("gbk", "replace")[:800])
+        raise WriteAbort("索引检查未通过：\n%s" % (chk.stdout + chk.stderr).decode("gbk", "replace")[:800])
     return exe
 
 
@@ -1399,9 +1414,13 @@ def cmd_rename(args, t):
         die("找不到 myisamchk.exe，无法重建索引（改名会动主键）。")
 
     bak = backup(db, t, "before_rename")
+    for ext in (".frm", ".MYD", ".MYI"):
+        nsrc = Path(db) / (NODE_FILE + ext)
+        if nsrc.exists():
+            shutil.copy2(nsrc, bak / nsrc.name)
     for f in {f for _, (_, h) in plan.items() for f, _, _ in h}:
         shutil.copy2(f, bak / f.name)
-    print("[*] 已备份到 %s" % bak)
+    print("[*] 已备份到 %s（含 cdb_node 与 SLG）" % bak)
 
     try:
         path = Path(db) / "cdb_bus.MYD"
@@ -1436,18 +1455,19 @@ def cmd_rename(args, t):
                         _set_label_width(data, pos, new)
                 f.write_bytes(data)
                 print("[*] 已更新图元名：%s（%d 处）" % (f.name, len(items)))
-    except SystemExit:
-        raise
-    except Exception as e:
+    except BaseException as e:
         warn("出错，正在回滚：%s" % e)
-        for ext in (".frm", ".MYD", ".MYI"):
-            src = bak / (t.spec["file"] + ext)
-            if src.exists():
-                shutil.copy2(src, Path(db) / src.name)
+        for base_nm in (t.spec["file"], NODE_FILE):
+            for ext in (".frm", ".MYD", ".MYI"):
+                src = bak / (base_nm + ext)
+                if src.exists():
+                    shutil.copy2(src, Path(db) / src.name)
         for f in {f for _, (_, h) in plan.items() for f, _, _ in h}:
             src = bak / f.name
             if src.exists():
                 shutil.copy2(src, f)
+        if isinstance(e, SystemExit):
+            raise
         die("已回滚到备份 %s" % bak)
 
     recs2, _ = t.read(db)
@@ -1511,12 +1531,26 @@ def cmd_sync_node(args, t):
     if exe is None:
         die("找不到 myisamchk.exe，无法重建索引。")
     bak = backup(db, t, "before_syncnode")
-    print("[*] 已备份到 %s" % bak)
+    for ext in (".frm", ".MYD", ".MYI"):
+        nsrc = Path(db) / (NODE_FILE + ext)
+        if nsrc.exists():
+            shutil.copy2(nsrc, bak / nsrc.name)
+    print("[*] 已备份 cdb_node 到 %s" % bak)
 
     mapping = {n["Bus_Name"]: new for n, new in plan}
-    hit = patch_node_names(db, mapping)
-    print("[*] 已修正 %d 条，正在重建节点表索引 ..." % hit)
-    _rebuild_index_file(db, NODE_FILE, exe)
+    try:
+        hit = patch_node_names(db, mapping)
+        print("[*] 已修正 %d 条，正在重建节点表索引 ..." % hit)
+        _rebuild_index_file(db, NODE_FILE, exe)
+    except BaseException as e:
+        warn("出错，正在回滚 cdb_node：%s" % e)
+        for ext in (".frm", ".MYD", ".MYI"):
+            src = bak / (NODE_FILE + ext)
+            if src.exists():
+                shutil.copy2(src, Path(db) / src.name)
+        if isinstance(e, SystemExit):
+            raise
+        die("已回滚 cdb_node 到备份 %s" % bak)
 
     left = [n for n in read_nodes(db)
             if by_id.get(n["ID"]) and n["Bus_Name"] != by_id[n["ID"]]]
@@ -1731,9 +1765,19 @@ def cmd_direction(args, t):
         die("找不到 myisamchk.exe，无法重建索引。")
     bak = backup(db, t, "before_direction")
     print("[*] 已备份到 %s" % bak)
-    write_fields(db, t, [(it["rec"], _flip_t2w(it["rec"])) for it in rev])
-    print("[*] 已翻转 %d 台，正在重建索引 ..." % len(rev))
-    _rebuild_index(db, t, exe)
+    try:
+        write_fields(db, t, [(it["rec"], _flip_t2w(it["rec"])) for it in rev])
+        print("[*] 已翻转 %d 台，正在重建索引 ..." % len(rev))
+        _rebuild_index(db, t, exe)
+    except BaseException as e:
+        warn("出错，正在回滚 %s：%s" % (t.spec["file"], e))
+        for ext in (".frm", ".MYD", ".MYI"):
+            src = bak / (t.spec["file"] + ext)
+            if src.exists():
+                shutil.copy2(src, Path(db) / src.name)
+        if isinstance(e, SystemExit):
+            raise
+        die("已回滚到备份 %s" % bak)
 
     items2, _ = plan_t2w_names(t.read(db)[0], kv)
     left = [it for it in items2 if it["rev"]]
@@ -1982,9 +2026,7 @@ def cmd_autoname(args, t):
                     _set_label_width(data, pos, nm)
             f.write_bytes(data)
             print("[*] 已更新图元名：%s（%d 处）" % (f.name, len(items)))
-    except SystemExit:
-        raise
-    except Exception as e:
+    except BaseException as e:
         warn("出错，回滚：%s" % e)
         for ext in (".frm", ".MYD", ".MYI"):
             src = bak / (t.spec["file"] + ext)
@@ -1994,6 +2036,8 @@ def cmd_autoname(args, t):
             src = bak / f.name
             if src.exists():
                 shutil.copy2(src, f)
+        if isinstance(e, SystemExit):
+            raise
         die("已回滚到 %s" % bak)
 
     recs2, _ = t.read(db)
@@ -2074,7 +2118,8 @@ def cmd_jobs(args):
     plan = dict(case=args.case, lf_job=args.lf_job, duration=args.duration,
                 fault_line=args.fault_line, fault_pct=args.fault_pct,
                 faults=args.faults, line_limit=args.line_limit,
-                backup_root=str(app_dir() / "backups"))
+                backup_root=str(app_dir() / "backups"),
+                myisamchk_exe=_myisamchk(), port=CFG["port"])
 
     rc = psasp_jobs.run_jobs(db, write=False, **plan)
     if rc:
@@ -2086,16 +2131,17 @@ def cmd_jobs(args):
     if not guard_write(args.force, args.stop_service, db, Table("bus")):
         return
     print()
-    rc = psasp_jobs.run_jobs(db, write=True, quiet=True, force=args.force, **plan)
-    if rc:
-        die("写入失败（返回码 %d），请按上面的提示处理。" % rc)
-
-    if db_port_open() is not True:
-        print("[*] 正在启动数据库服务 ...")
-        if service_start():
-            print("[√] 服务已启动，可以直接打开 PSASP。")
-        else:
-            warn("服务没起来，请执行：net start %s" % CFG["service"])
+    try:
+        rc = psasp_jobs.run_jobs(db, write=True, quiet=True, force=args.force, **plan)
+        if rc:
+            die("写入失败（返回码 %d），请按上面的提示处理。" % rc)
+    finally:
+        if db_port_open() is not True:
+            print("[*] 正在启动数据库服务 ...")
+            if service_start():
+                print("[√] 服务已启动，可以直接打开 PSASP。")
+            else:
+                warn("服务没起来，请执行：net start %s" % CFG["service"])
 
 
 def cmd_import(args):

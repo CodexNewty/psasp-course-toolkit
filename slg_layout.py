@@ -155,7 +155,8 @@ def relaunch_as_admin() -> bool:
         return False
 
 
-def psasp_running() -> bool:
+def psasp_running():
+    """三态检测 PSASP.exe：True / False / None(检测失败)。"""
     try:
         res = subprocess.run(
             ["tasklist", "/FI", "IMAGENAME eq PSASP.exe", "/NH"],
@@ -163,9 +164,11 @@ def psasp_running() -> bool:
             text=True,
             timeout=5,
         )
+        if res.returncode != 0:
+            return None
         return "psasp.exe" in res.stdout.lower()
     except Exception:
-        return False
+        return None
 
 
 def _reg_get(hive, path: str, name: str):
@@ -696,9 +699,16 @@ def apply_changes(parsed: ParsedSLG, changes: list[dict], proj_label: str) -> Pa
         struct.pack_into("<ii", buf, t0 + 113, nax, nay)
 
     assert len(buf) == orig_len, "内部错误：文件长度发生变化"
-    parsed.path.write_bytes(bytes(buf))
-    # 写后立即回读验证所有五重不变量及 abs == sym + dxdy
-    parse_slg(parsed.path, verify_abs_sync=True)
+    tmp = parsed.path.with_suffix(parsed.path.suffix + ".new")
+    try:
+        tmp.write_bytes(bytes(buf))
+        # 先对临时文件回读校验所有五重不变量及 abs == sym + dxdy，通过后再原子替换
+        parse_slg(tmp, verify_abs_sync=True)
+        os.replace(tmp, parsed.path)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        shutil.copy2(bak_file, parsed.path)
+        raise
     return bak_file
 
 
