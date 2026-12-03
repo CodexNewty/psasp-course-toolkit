@@ -4,6 +4,9 @@
 [![Python 3.8+](https://img.shields.io/badge/Python-3.8%2B-green.svg)](https://www.python.org/)
 [![Platform: Windows](https://img.shields.io/badge/Platform-Windows-lightgrey.svg)](#)
 
+> 当前版本 **v1.2.1**（2026-12-04）：主流程 1→5 一键通关；修复「计算作业」写入时
+> `sc_case` 索引重建失败导致整批回滚、短路作业写不进去的问题。
+
 专为电气工程专业 **PSASP 7.4 电力系统运行方式分析课程设计** 打造的一站式效率工具：
 **Word 题目半自动提取 → 全网标幺值自动计算 → 一键生成建模蓝图与 CSV/JSON → 智能重命名与直写 PSASP 数据库**。
 
@@ -105,13 +108,15 @@ python psasp_calc.py cases/case_DEMO.json
 
 ## 自行打包 Windows 可执行文件（可选）
 
-如需给未安装 Python 的同学使用，可用 PyInstaller 打包并发布到 GitHub Releases：
+如需给未安装 Python 的同学使用，可用 PyInstaller 打包并发布到 GitHub Releases。
+仓库自带 `build.ps1` 一键打包（会先跑单测、再出 `release\v<版本>\` + SHA256），手打命令如下：
 
 ```bat
 pip install pyinstaller python-docx
-pyinstaller --onefile --name psasp-data --hidden-import psasp_jobs --add-data "templates;templates" psasp_data.py
+pyinstaller --onefile --name psasp-data --hidden-import psasp_jobs --hidden-import psasp_lf_jobs --add-data "templates;templates" psasp_data.py
 pyinstaller --onefile --uac-admin --name psasp-menu --paths . ^
-  --hidden-import slg_layout --hidden-import psasp_jobs --hidden-import docx_to_json --hidden-import psasp_calc ^
+  --hidden-import slg_layout --hidden-import psasp_jobs --hidden-import psasp_lf_jobs ^
+  --hidden-import docx_to_json --hidden-import psasp_calc ^
   --collect-submodules docx --collect-data docx ^
   --exclude-module matplotlib --exclude-module PIL ^
   --add-data "templates;templates" psasp_menu.py
@@ -129,16 +134,29 @@ pyinstaller --onefile --uac-admin --name psasp-menu --paths . ^
 
 本工具支持纯命令行非交互调用，详见 [docs/完整接口与数据库文档.md](docs/完整接口与数据库文档.md) 附录 B：
 ```bat
-:: 1) 一键导入元件参数
-python psasp_data.py --db "<工程目录>\db" import output/DEMO/json/DEMO_大方式_改值.json --yes --stop-service
+:: 1) 大方式写入 BASIC，并生成 方案 1 + 作业_1(大) + 作业_2(小) 与独立快照
+python psasp_data.py --db "<工程目录>\db" lf-jobs ^
+  --big output/DEMO/json/DEMO_大方式_改值.json ^
+  --small output/DEMO/json/DEMO_小方式_改值.json --yes --stop-service
 
-:: 2) 算完大方式潮流 作业_1 后，一键写入 N-1/N-2、国标三相短路与暂态稳定故障序列
+:: 2) 打开 PSASP 算完 作业_1 后，一键写入 N-1/N-2、国标三相短路与暂态稳定故障序列
 net stop mysql_psasp
 python psasp_jobs.py --db "<工程目录>\db" --case cases/case_DEMO.json --yes
 net start mysql_psasp
 ```
 
 ---
+
+## 版本记录
+
+| 版本 | 日期 | 主要内容 |
+|---|---|---|
+| **v1.2.1** | 2026-12-04 | 修复「一键写入计算作业」`sc_case` 索引重建失败导致整批回滚；改用 `myisamchk -r` + `-c` |
+| v1.2.0 | 2026-12-02 | 菜单重排为 1→5 主流程；新增「一键灌参 + 生成大/小方式潮流作业」（方案 1 + 作业_1 + 作业_2） |
+| v1.1.2 | 2026-12-01 | Word 算参体验（拓扑图白底、抽头识别、任意两站故障）；交流线统一方向 + 规范 `ID_No` |
+| v1.1.1 / v1.0.0 | 2026-11 | 首个公开版本与早期稳定版 |
+
+详见 [Releases](https://github.com/CodexNewty/psasp-course-toolkit/releases)。
 
 ## 免责声明
 
