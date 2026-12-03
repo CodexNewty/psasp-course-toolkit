@@ -24,7 +24,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import psasp_data as core  # noqa: E402
 
-VERSION = "1.2.0"
+VERSION = "1.2.1"
 
 # 单线图排版模块：优先 exe 同级（打包后已内嵌，源码运行时才需要），可用 PSASP_LAYOUT_DIR 指定
 for _cand in (core.app_dir(),

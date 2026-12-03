@@ -14,7 +14,7 @@ PSASP 7.4 一键写入计算作业配置（N-1 / N-2 + 三相短路 + 暂态稳�
   - 默认预演（dry-run），加 --yes 才写盘
   - 写入前检查 PSASP 已关闭、mysql_psasp 服务已停止（端口 3308 空闲）
   - 自动备份全部涉及的 .frm/.MYD/.MYI 到 backups/before_jobs_<时间戳>/
-  - 写入后自动调用 myisamchk.exe -rq 重建 .MYI 索引，确保 MySQL 索引 100% 一致
+  - 写入后自动调用 myisamchk.exe -r 全量重建 .MYI 并 -c 校验，确保索引一致
 
 用法:
   预演（按题目 JSON 自动解析暂态故障 + 自动配对全网双回 N-2）:
@@ -603,12 +603,18 @@ def run_jobs(db, case=None, lf_job="作业_1", duration=None, fault_line=None,
             else:
                 print("[!] 当前工程尚未初始化暂稳表(st_case)，已跳过暂态稳定作业。")
 
-        print("[*] 正在用 myisamchk -rq 重建 MyISAM 索引 ...")
+        # 必须用 -r 全量重建：.MYD 被整表重写后，旧 .MYI 里的删除链已失效，
+        # -rq 的快速恢复会顺着旧删除链报 “record at pos 0 is not remove-marked” 并中止。
+        print("[*] 正在用 myisamchk -r 重建 MyISAM 索引 ...")
         for t in written_tables:
-            r = subprocess.run([str(myisamchk), "-rq", str(db / f"{t}.MYI")],
+            r = subprocess.run([str(myisamchk), "-r", str(db / f"{t}.MYI")],
                                capture_output=True, text=True)
             if r.returncode != 0:
                 raise RuntimeError(f"{t} 索引重建失败:\n{r.stderr}")
+            c = subprocess.run([str(myisamchk), "-c", str(db / f"{t}.MYI")],
+                               capture_output=True, text=True)
+            if c.returncode != 0:
+                raise RuntimeError(f"{t} 索引校验失败:\n{c.stderr}")
     except BaseException as e:
         print(f"[x] 作业写入出错，正在自动回滚全部表：{e}")
         _rollback_all()
