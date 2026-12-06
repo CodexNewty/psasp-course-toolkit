@@ -9,6 +9,7 @@ PSASP 7.4 一键写入计算作业配置（N-1 / N-2 + 三相短路 + 暂态稳�
   1. 静态安全分析 : N1_Check (全网 N-1) + N2_Check (自动配对全部同塔双回 N-2) + 越限监视阈值
   2. 三相短路     : 作业1 (基于方案 -> 作业_1, ABC 全网母线, 国标 GB/T 15544 C=1.1)
   3. 暂态稳定     : 作业_1 (总时长 + 故障线路/位置 K% + 多段短路与切线故障序列)
+                    + 自动勾选「发电机功角」输出变量 (st_out.Variable=1 + st_var_inf)，算完即可出曲线
 
 安全机制:
   - 默认预演（dry-run），加 --yes 才写盘
@@ -287,6 +288,81 @@ def infer_faults_from_case(case_cfg):
     return duration, fault_line, fault_pct, []
 
 
+def discover_generators(db, lf_no=1):
+    """读取基准潮流作业快照（ls5_n，回退 cdb_generat）里的全部发电机，返回 (names, ref)。
+
+    功角输出变量要覆盖**全部**发电机（含停机的），与 PSASP「输出信息」里列出的
+    G0..Gn 一致；排序按参考机优先、再按名字尾部数字。
+    """
+    rows = []
+    for tbl in (f"ls5_{lf_no}", "cdb_generat"):
+        if (db / f"{tbl}.frm").exists() and (db / f"{tbl}.MYD").exists():
+            try:
+                _, _, r = read_table(db, tbl)
+                if r:
+                    rows = r
+                    break
+            except Exception:
+                pass
+    if not rows:
+        return [], ""
+    seen = set()
+    gens = []
+    for r in rows:
+        name = (r.get("ID_Name") or "").strip()
+        if not name or name in seen:
+            continue
+        seen.add(name)
+        gens.append(r)
+    if not gens:
+        return [], ""
+    ref = None
+    for r in gens:                                  # 1) 明确叫 G0
+        if r["ID_Name"].upper() == "G0":
+            ref = r["ID_Name"]
+            break
+    if ref is None:                                 # 2) 节点类型 = 平衡机
+        for r in gens:
+            if r.get("Mode_Ctrl") == 0:
+                ref = r["ID_Name"]
+                break
+    if ref is None:                                 # 3) Tj 最大
+        ref = max(gens, key=lambda r: float(r.get("Tj", 0.0) or 0.0))["ID_Name"]
+
+    def _num(n):
+        m = re.search(r"(\d+)\s*$", n)
+        return int(m.group(1)) if m else 10 ** 6
+
+    gens.sort(key=lambda r: (r["ID_Name"] != ref, _num(r["ID_Name"]), r["ID_Name"]))
+    return [r["ID_Name"] for r in gens], ref
+
+
+def build_st_var_rows(cols, reclen, st_case_no, gen_names, ref_gen, id_start=1):
+    """生成 st_var_inf 记录：为每台发电机添加相对参考机的「发电机功角」输出变量。
+
+    id_start 用于多作业共存时避开已有记录的主键；单作业时从 1 开始（与 PSASP 一致）。
+    """
+    rows = []
+    for idx, gname in enumerate(gen_names, start=1):
+        vals = {
+            "ID": id_start + idx - 1,
+            "Case_No": st_case_no,
+            "Coord_ID": 1,
+            "Coord_Name": "发电机功角",
+            "Coord_Mont": 0,
+            "Var_ID": idx,
+            "ID_Name": gname,
+            "ID_Name2": ref_gen,
+            "ID_Type": -1,
+            "Type": 1,
+            "Sub_Type": 0,
+            "Var_Name": f"{gname}_{ref_gen}(deg.)",
+            "IsAnalysis": 0,
+        }
+        rows.append(pack_record(reclen, cols, vals, hdr_hex="fd"))
+    return rows
+
+
 def build_fault_rows(cols, reclen, st_case_no, fault_line, fault_pct, segs):
     rows = []
     for idx, (t1, t2, kind) in enumerate(segs, start=1):
@@ -442,6 +518,8 @@ def run_jobs(db, case=None, lf_job="作业_1", duration=None, fault_line=None,
             except Exception:
                 pass
 
+    gen_names, ref_gen = discover_generators(db, lf_no)
+
     if not quiet:
         print(f"目标工程库 : {db}")
         print(f"基准潮流   : {lf_job} (Case_No = {lf_no})")
@@ -458,6 +536,8 @@ def run_jobs(db, case=None, lf_job="作业_1", duration=None, fault_line=None,
             print(f"  [4] 暂态稳定 作业_1   : 总时长 {dur}s, 步长 0.01s, 线路 {fline} ({fpct}%)")
             for s_i, (t1, t2, k) in enumerate(segs, 1):
                 print(f"        故障段 {s_i}: {t1}s -> {t2}s  [{k}]")
+            if gen_names and ref_gen:
+                print(f"        输出变量: 发电机功角 {', '.join(gen_names)}（参考机 {ref_gen}，算完可直接出曲线）")
         else:
             print("  [4] 暂态稳定          : （未提供故障线路/序列，跳过写入 st_case / st_fault）")
 
@@ -480,7 +560,7 @@ def run_jobs(db, case=None, lf_job="作业_1", duration=None, fault_line=None,
 
     target_tables = ["sa_case", "sa_overlimit", "sa_outcase", "sc_case", "sc_calcon"]
     if fline and segs:
-        target_tables += ["st_case", "st_fault"]
+        target_tables += ["st_case", "st_fault", "st_out", "st_var_inf"]
     root = Path(backup_root) if backup_root else Path(__file__).resolve().parent / "backups"
     bak_dir = root / f"before_jobs_{time.strftime('%Y%m%d_%H%M%S')}"
     bak_dir.mkdir(parents=True, exist_ok=True)
@@ -600,6 +680,45 @@ def run_jobs(db, case=None, lf_job="作业_1", duration=None, fault_line=None,
                 sf_rows = build_fault_rows(cols, rl, 1, fline, fpct, segs)
                 (db / "st_fault.MYD").write_bytes(b"".join(sf_rows))
                 written_tables += ["st_case", "st_fault"]
+
+                # 自动勾选「发电机功角」输出变量（st_out.Variable=1 + st_var_inf），
+                # 这样 PSASP 跑完暂稳就会直接生成 Result\0001STOUT0000.DDD，「直接方式输出」立即可出图。
+                if gen_names and ref_gen and all(ensure_table_schema(db, t) for t in ("st_out", "st_var_inf")):
+                    rl_o, cols_o, existing_so = read_table(db, "st_out")
+                    tmpl_so = existing_so[0]["__raw__"] if existing_so else None
+                    # PSASP 自己配置时是把占位行（Case_No=1/ID=1）换掉、用 max(ID)+1 新建一条；
+                    # 其它 Case_No 的输出作业原样保留，不被覆盖。
+                    keep_so = [r for r in existing_so if r.get("Case_No") != 1]
+                    same_so = [r for r in existing_so if r.get("Case_No") == 1]
+                    done = [r for r in same_so if r.get("Variable") == 1]
+                    if done:                                   # 已经是配好的输出作业：沿用 ID，重复跑不漂移
+                        new_id = done[0].get("ID", 2)
+                    else:                                      # 替换占位行：与 PSASP 一样取 max+1
+                        new_id = max([r.get("ID", 0) for r in existing_so] or [1]) + 1
+                    so_row = pack_record(rl_o, cols_o, {
+                        "ID": new_id, "Case_No": 1, "AnaFunc": 3, "LAnaMon": 1,
+                        "Fault_120": 0, "Variable": 1, "Bus_120": 0,
+                        "MDTLF": 0, "MDTOut": 0, "MDTFau": 1,
+                        "DTLF": 0.0, "DTOUT": 100.0, "DTFau": 50.0,
+                        "DTMON": 0.0, "DTMRef": 0.0,
+                    }, template=tmpl_so, hdr_hex="ff")
+                    (db / "st_out.MYD").write_bytes(
+                        b"".join([r["__raw__"] for r in keep_so] + [so_row]))
+
+                    rl_v, cols_v, existing_sv = read_table(db, "st_var_inf")
+                    keep_sv = [r for r in existing_sv if r.get("Case_No") != 1]
+                    same_sv = [r for r in existing_sv if r.get("Case_No") == 1]
+                    if same_sv:                                # 重复跑：沿用原有 ID 区间
+                        next_id = min(r.get("ID", 1) for r in same_sv)
+                    else:
+                        next_id = max([r.get("ID", 0) for r in keep_sv] or [0]) + 1
+                    sv_rows = build_st_var_rows(cols_v, rl_v, 1, gen_names, ref_gen,
+                                                id_start=next_id)
+                    (db / "st_var_inf.MYD").write_bytes(
+                        b"".join([r["__raw__"] for r in keep_sv] + sv_rows))
+                    written_tables += ["st_out", "st_var_inf"]
+                else:
+                    print("[!] 缺少 st_out / st_var_inf 表结构，已跳过「发电机功角」输出变量配置")
             else:
                 print("[!] 当前工程尚未初始化暂稳表(st_case)，已跳过暂态稳定作业。")
 

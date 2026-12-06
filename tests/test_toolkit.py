@@ -304,6 +304,56 @@ class TestCallSignatures(unittest.TestCase):
         self.assertEqual(problems, [], "\n".join(problems))
 
 
+class TestStVarInf(unittest.TestCase):
+    """暂稳「发电机功角」输出变量：结构样本取自 A1_Grid（PSASP 7.4 自己写出的格式）。"""
+
+    FRM = ROOT / "tests" / "fixtures" / "st_var_inf.frm"
+
+    @staticmethod
+    def _decode(row, cols, name):
+        import struct
+        typ, flen, off = cols[name]
+        if typ == "INT":
+            return struct.unpack_from("<i", row, off)[0]
+        if typ == "SHORT":
+            return struct.unpack_from("<h", row, off)[0]
+        if typ == "TINY":
+            return struct.unpack_from("<b", row, off)[0]
+        if typ == "DOUBLE":
+            return struct.unpack_from("<d", row, off)[0]
+        return row[off:off + flen].rstrip(b"\x00 ").decode("gbk", "replace")
+
+    def test_rows_match_psasp_layout(self):
+        rl, cols = psasp_jobs.parse_frm(self.FRM)
+        self.assertEqual(rl, 549)
+        rows = psasp_jobs.build_st_var_rows(cols, rl, 1, ["G0", "G1", "G2", "G3"], "G0")
+        self.assertEqual(len(rows), 4)
+        for i, row in enumerate(rows, start=1):
+            self.assertEqual(len(row), rl)
+            self.assertEqual(row[0], 0xFD)          # PSASP 写出来就是 0xFD
+            self.assertEqual(self._decode(row, cols, "ID"), i)
+            self.assertEqual(self._decode(row, cols, "Case_No"), 1)
+            self.assertEqual(self._decode(row, cols, "Coord_Name"), "发电机功角")
+            self.assertEqual(self._decode(row, cols, "ID_Name2"), "G0")
+            self.assertEqual(self._decode(row, cols, "Var_Name"),
+                             "G%d_G0(deg.)" % (i - 1))
+
+    def test_discover_generators_sorted_and_keeps_offline(self):
+        fake = [
+            {"ID_Name": "G1", "Valid": 1, "Mode_Ctrl": -1, "Tj": 5.0},
+            {"ID_Name": "G0", "Valid": 1, "Mode_Ctrl": 0, "Tj": 50.0},
+            {"ID_Name": "G2", "Valid": 0, "Mode_Ctrl": -1, "Tj": 5.0},
+        ]
+        with tempfile.TemporaryDirectory() as td:
+            db = Path(td)
+            (db / "ls5_1.frm").write_bytes(b"")
+            (db / "ls5_1.MYD").write_bytes(b"")
+            with mock.patch.object(psasp_jobs, "read_table", return_value=(0, {}, fake)):
+                names, ref = psasp_jobs.discover_generators(db, 1)
+        self.assertEqual(names, ["G0", "G1", "G2"])   # 参考机在前；停机的 G2 也保留
+        self.assertEqual(ref, "G0")
+
+
 class TestPsaspDataSafety(unittest.TestCase):
     def test_all_5_tables_rec_len(self):
         expected = {"acline": 1285, "load": 757, "generat": 821, "t2w": 1067, "bus": 445}
